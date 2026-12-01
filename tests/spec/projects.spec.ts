@@ -6,7 +6,7 @@ import {
 	fetchProjectsWithRetry
 } from '../utils/fetch.util';
 import type { Activity } from '../types/activity.type';
-import { Project, ProjectStatusCounts } from 'types/project.type';
+import { Project } from 'types/project.type';
 import { TEST_COMPOSE_YAML, TEST_ENV_FILE } from '../setup/project.data';
 import { openRowActionsMenu } from '../utils/table-actions.util';
 import { getCodeMirrorValue, setCodeMirrorValue } from '../utils/playwright.util';
@@ -311,12 +311,6 @@ async function createExitedMarkerProject(page: Page, projectName: string) {
 
 const createdProjectNames = new Set<string>();
 let realProjects: Project[] = [];
-let projectCounts: ProjectStatusCounts = {
-	runningProjects: 0,
-	stoppedProjects: 0,
-	totalProjects: 0,
-	archivedProjects: 0
-};
 
 function getRequiredGitOpsProject(): Project & { id: string } {
 	const project = realProjects.find((candidate) => candidate.gitOpsManagedBy);
@@ -330,15 +324,19 @@ test.beforeEach(async ({ page, registerCleanup }) => {
 	registerCleanup(async () => {
 		for (const name of createdProjectNames) await destroyProjectByNameViaAPI(page, name);
 	});
-	await navigateToProjects(page);
-
-	realProjects = await fetchProjectsWithRetry(page);
-	projectCounts = await fetchProjectCountsWithRetry(page);
-	expect(realProjects.length, 'Project setup must provide at least one project').toBeGreaterThan(0);
 });
 
 test.describe('Projects Page', () => {
+	test.beforeEach(async ({ page }) => {
+		await navigateToProjects(page);
+		realProjects = await fetchProjectsWithRetry(page);
+		expect(realProjects.length, 'Project setup must provide at least one project').toBeGreaterThan(
+			0
+		);
+	});
+
 	test('should display summary cards with correct counts', async ({ page }) => {
+		const projectCounts = await fetchProjectCountsWithRetry(page);
 		await expect(
 			page.getByText(`${projectCounts.totalProjects} Total`, {
 				exact: true
@@ -976,6 +974,13 @@ test.describe('New Compose Project Page', () => {
 });
 
 test.describe('GitOps Managed Project', () => {
+	test.beforeEach(async ({ page }) => {
+		realProjects = await fetchProjectsWithRetry(page);
+		expect(realProjects.length, 'Project setup must provide at least one project').toBeGreaterThan(
+			0
+		);
+	});
+
 	test('should navigate back to gitops when opened from the git syncs page', async ({ page }) => {
 		const gitOpsProject = getRequiredGitOpsProject();
 
@@ -1146,6 +1151,13 @@ test.describe('GitOps Managed Project', () => {
 });
 
 test.describe('Project Detail Page', () => {
+	test.beforeEach(async ({ page }) => {
+		realProjects = await fetchProjectsWithRetry(page);
+		expect(realProjects.length, 'Project setup must provide at least one project').toBeGreaterThan(
+			0
+		);
+	});
+
 	test('should navigate back to projects by default', async ({ page }) => {
 		expect(realProjects.length, 'No projects available for back navigation test').toBeGreaterThan(
 			0
@@ -1510,6 +1522,63 @@ test.describe('Project Detail Page', () => {
 		} finally {
 			await destroyProjectByNameViaAPI(page, projectName);
 		}
+	});
+
+	test('should send only the edited .env file when saving', async ({ page }) => {
+		// Created through the API: the new project page trims file contents, and the
+		// regression only shows when the files on disk end in a newline.
+		const projectName = `env-only-save-${Date.now()}`;
+		createdProjectNames.add(projectName);
+		const created = await readApiData<Project>(
+			await page.request.post(ROUTES.apiProjects, {
+				multipart: {
+					project: JSON.stringify({
+						name: projectName,
+						composeContent: TEST_COMPOSE_YAML,
+						envContent: TEST_ENV_FILE
+					}),
+					manifest: JSON.stringify({ fileChanges: [] })
+				}
+			}),
+			`Create project ${projectName}`
+		);
+		expect(created.id).toBeTruthy();
+		expect((await fetchProjectDetail(page, created.id!, '/compose')).composeContent).toBe(
+			TEST_COMPOSE_YAML
+		);
+
+		await page.goto(`/projects/${created.id}?env=0`);
+		await page.waitForLoadState('load');
+
+		const configTab = page.getByRole('tab', { name: 'Configuration', exact: true });
+		await configTab.click();
+		await page.waitForLoadState('load');
+
+		const workspaceFilesLabel = page.getByText('Files', { exact: true });
+		await expect(page.locator('.cm-editor').filter({ visible: true }).first()).toBeVisible();
+		if (!(await workspaceFilesLabel.isVisible())) {
+			await page.getByRole('switch', { name: 'Toggle workspace mode', exact: true }).click();
+			await expect(workspaceFilesLabel).toBeVisible();
+		}
+
+		await page.getByRole('button', { name: '.env' }).first().click();
+		await expect(page.locator('[data-tab-key="env"][data-active="true"]')).toBeVisible();
+
+		const envEditor = page.locator('.cm-editor').filter({ visible: true }).first();
+		const updatedEnv = `${TEST_ENV_FILE}ARCANE_ENV_ONLY_SAVE=${Date.now()}\n`;
+		await setCodeMirrorValue(envEditor, updatedEnv);
+
+		const saveRequestPromise = page.waitForRequest(
+			(request) =>
+				request.method() === 'PATCH' &&
+				getPathname(request.url()) === `${ROUTES.apiProjects}/${created.id}`
+		);
+		const saveButton = page.getByRole('button', { name: 'Save', exact: true }).first();
+		await expect(saveButton).toBeEnabled();
+		await saveButton.click();
+
+		expect((await saveRequestPromise).postDataJSON()).toEqual({ envContent: updatedEnv });
+		await expect(saveButton).toBeDisabled();
 	});
 
 	test(

@@ -47,6 +47,7 @@ var (
 			"settings.category.authentication",
 			"settings.category.notifications",
 			"settings.category.roles",
+			"settings.category.groups",
 			"settings.category.s3destinations",
 			"settings.category.systembackups",
 			"settings.category.users",
@@ -159,13 +160,25 @@ var (
 		routeSurface("route.gitops.repositories", "/gitops/repositories", "Git Repositories", AccessScopeModeGlobalOnly, []string{PermGitReposList, PermGitReposRead}, 43),
 
 		settingsCategorySurface("apikeys", "/system/api-keys", "API Keys", AccessScopeModeGlobalOnly, []string{PermApiKeysList, PermApiKeysRead}),
-		allOfSettingsCategorySurface("authentication", "/system/authentication", "Authentication", AccessScopeModeGlobalOnly, AllPermissions()),
+		{
+			ID:          "settings.category.authentication",
+			Kind:        AccessSurfaceKindSettingsCategory,
+			URL:         "/system/authentication",
+			Label:       "Authentication",
+			AccessMode:  AccessModePermissions,
+			MatchMode:   AccessMatchModeAllOf,
+			ScopeMode:   AccessScopeModeGlobalOnly,
+			Permissions: AllPermissions(),
+		},
 		settingsCategorySurface("notifications", "/system/notifications", "Notifications", AccessScopeModeGlobalOnly, []string{PermNotificationsList, PermNotificationsRead}),
 		settingsCategorySurface("roles", "/system/roles", "Roles", AccessScopeModeGlobalOnly, []string{PermRolesList, PermRolesRead}),
+		settingsCategorySurface("groups", "/system/groups", "Groups", AccessScopeModeGlobalOnly, []string{PermGroupsList, PermGroupsRead}),
 		settingsCategorySurface("s3destinations", "/system/backups/s3", "S3 Destinations", AccessScopeModeGlobalOnly, []string{PermS3DestinationsList, PermS3DestinationsRead}),
 		settingsCategorySurface("systembackups", "/system/backups", "Backups", AccessScopeModeGlobalOnly, []string{PermSystemBackupsList, PermSystemBackupsRead}),
 		allOfRouteSurface("route.settings.roles.new", "/system/roles/new", "Create role", AccessScopeModeGlobalOnly, AllPermissions()),
 		allOfRouteSurface("route.settings.roles.detail", "/system/roles/{id}", "Role", AccessScopeModeGlobalOnly, AllPermissions()),
+		allOfRouteSurface("route.settings.groups.new", "/system/groups/new", "Create group", AccessScopeModeGlobalOnly, AllPermissions()),
+		allOfRouteSurface("route.settings.groups.detail", "/system/groups/{id}", "Group", AccessScopeModeGlobalOnly, AllPermissions()),
 		settingsCategorySurface("users", "/system/users", "Users", AccessScopeModeGlobalOnly, []string{PermUsersList, PermUsersRead}),
 		settingsCategorySurface("secrets", "/system/secrets", "Secret Sources", AccessScopeModeGlobalOnly, []string{PermSecretSourcesRead}),
 		settingsCategorySurface("webhooks", "/system/webhooks", "Webhooks", AccessScopeModeEnvPlusGlobal, []string{PermWebhooksList}),
@@ -179,7 +192,16 @@ var (
 		settingsCategorySurface("tunnel", "/settings/tunnel", "Agent Tunnel", AccessScopeModeEnvPlusGlobal, []string{PermEnvironmentSettingsRead}),
 		settingsCategorySurface("activity", "/settings/activity", "Activity", AccessScopeModeEnvPlusGlobal, []string{PermEnvironmentSettingsRead}),
 		settingsCategorySurface("build", "/settings/builds", "Builds", AccessScopeModeEnvPlusGlobal, []string{PermEnvironmentSettingsRead}),
-		allOfSettingsCategorySurface("jobschedule", "/settings/automations", "Automations", AccessScopeModeEnvPlusGlobal, []string{PermJobsList, PermEnvironmentSettingsRead}),
+		{
+			ID:          "settings.category.jobschedule",
+			Kind:        AccessSurfaceKindSettingsCategory,
+			URL:         "/settings/automations",
+			Label:       "Automations",
+			AccessMode:  AccessModePermissions,
+			MatchMode:   AccessMatchModeAllOf,
+			ScopeMode:   AccessScopeModeEnvPlusGlobal,
+			Permissions: []string{PermJobsList, PermEnvironmentSettingsRead},
+		},
 	}
 
 	accessSurfacesByID = buildAccessSurfaceIndex(accessSurfaces)
@@ -279,15 +301,22 @@ func routeSurface(id, url, label, scopeMode string, permissions []string, fallba
 		AccessMode:    AccessModePermissions,
 		MatchMode:     AccessMatchModeAnyOf,
 		ScopeMode:     scopeMode,
-		Permissions:   append([]string(nil), permissions...),
+		Permissions:   slices.Clone(permissions),
 		FallbackOrder: fallbackOrder,
 	}
 }
 
 func allOfRouteSurface(id, url, label, scopeMode string, permissions []string) AccessSurface {
-	surface := routeSurface(id, url, label, scopeMode, permissions, 0)
-	surface.MatchMode = AccessMatchModeAllOf
-	return surface
+	return AccessSurface{
+		ID:          id,
+		Kind:        AccessSurfaceKindRoute,
+		URL:         url,
+		Label:       label,
+		AccessMode:  AccessModePermissions,
+		MatchMode:   AccessMatchModeAllOf,
+		ScopeMode:   scopeMode,
+		Permissions: slices.Clone(permissions),
+	}
 }
 
 func settingsCategorySurface(categoryID, url, label, scopeMode string, permissions []string) AccessSurface {
@@ -299,14 +328,8 @@ func settingsCategorySurface(categoryID, url, label, scopeMode string, permissio
 		AccessMode:  AccessModePermissions,
 		MatchMode:   AccessMatchModeAnyOf,
 		ScopeMode:   scopeMode,
-		Permissions: append([]string(nil), permissions...),
+		Permissions: slices.Clone(permissions),
 	}
-}
-
-func allOfSettingsCategorySurface(categoryID, url, label, scopeMode string, permissions []string) AccessSurface {
-	surface := settingsCategorySurface(categoryID, url, label, scopeMode, permissions)
-	surface.MatchMode = AccessMatchModeAllOf
-	return surface
 }
 
 func landingSurface(id, url, label string, children []string, fallbackOrder int) AccessSurface {
@@ -318,7 +341,7 @@ func landingSurface(id, url, label string, children []string, fallbackOrder int)
 		AccessMode:    AccessModeAnyChild,
 		MatchMode:     AccessMatchModeAnyOf,
 		ScopeMode:     AccessScopeModeEnvPlusGlobal,
-		Children:      append([]string(nil), children...),
+		Children:      slices.Clone(children),
 		FallbackOrder: fallbackOrder,
 	}
 }

@@ -13,12 +13,10 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/libtnb/sqlite"
-	"github.com/moby/moby/api/types/swarm"
-	"github.com/moby/moby/client"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
-
-	"kit.getarcane.app/docker/streams/bus"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
@@ -410,13 +408,13 @@ func newDownStackTestService(t *testing.T, removed *[]string) *Service {
 	}))
 	t.Cleanup(server.Close)
 
-	cli, err := client.New(client.WithHost(server.URL), client.WithAPIVersion("1.41"), client.WithHTTPClient(server.Client()))
+	cli, err := mobyClient.New(mobyClient.WithHost(server.URL), mobyClient.WithAPIVersion("1.41"), mobyClient.WithHTTPClient(server.Client()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cli.Close() })
 
 	return NewService(ServiceParams{
 		Secrets:         testSecretHooks(),
-		DockerService:   dockerInternal.NewDockerClientService(ctx, db, settingsSvc, bus.Config{}).WithClient(cli),
+		DockerService:   dockerInternal.NewDockerClientService(ctx, db, settingsSvc, dockerInternal.ClientServiceOptions{}).WithClient(cli),
 		EnsureManager:   func(context.Context) error { return nil },
 		SettingsService: settingsSvc,
 	})
@@ -473,7 +471,7 @@ func testSecretHooks() types.SwarmSecretHooks {
 		Resolve: func(context.Context, types.SecretOwner) (types.SecretResolution, error) {
 			return types.SecretResolution{}, nil
 		},
-		Prepare: func(_ context.Context, spec swarm.ServiceSpec, _ types.SecretResolution) (swarm.ServiceSpec, error) {
+		Prepare: func(_ context.Context, spec mobySwarm.ServiceSpec, _ types.SecretResolution) (mobySwarm.ServiceSpec, error) {
 			return spec, nil
 		},
 		Record: func(context.Context, types.SecretOwner, types.SecretResolution) error { return nil },

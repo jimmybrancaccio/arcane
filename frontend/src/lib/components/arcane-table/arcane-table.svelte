@@ -2,13 +2,13 @@
 	import { createTable, createTableState, renderComponent, renderSnippet } from '@tanstack/svelte-table';
 	import type { ColumnFiltersState, RowSelectionState, SortingState, ColumnVisibilityState } from '@tanstack/table-core';
 	import { PersistedState } from 'runed';
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import type { Snippet } from 'svelte';
 	import type { Component } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 
 	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
-	import * as Alert from '#lib/components/ui/alert/index.js';
+	import * as Popover from '#lib/components/ui/popover/index.js';
 	import { TABLE_PAGE_SIZE_ALL } from '#lib/constants/table-pagination.js';
 	import { IsMobile } from '#lib/hooks/is-mobile.svelte.js';
 	import { AlertIcon } from '#lib/icons/index.js';
@@ -19,7 +19,7 @@
 	import type { SearchPaginationSortRequest } from '#lib/types/ui/pagination.js';
 	import { cn } from '#lib/utils.js';
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
-	import { rowKey, type EnvironmentFailure } from '#lib/utils/environments.js';
+	import { ENVIRONMENT_FILTER, rowKey, type EnvironmentFailure } from '#lib/utils/environments.js';
 	import { trackOverflow, type ScrollOverflow } from '#lib/utils/overflow.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
@@ -94,7 +94,8 @@
 		onGroupToggle,
 		imageNameFilterOptions,
 		expandedRowContent,
-		emptyState
+		emptyState,
+		loadingState
 	}: {
 		items: Paginated<TData> & { failedEnvironments?: EnvironmentFailure[]; excludedEnvironments?: EnvironmentRef[] };
 		requestOptions: SearchPaginationSortRequest;
@@ -143,12 +144,18 @@
 		imageNameFilterOptions?: string[];
 		expandedRowContent?: Snippet<[{ row: ArcaneRow<TData>; item: TData }]>;
 		emptyState?: Snippet;
+		loadingState?: Snippet;
 	} = $props();
 
 	const DEFAULT_LIMIT = 20;
 
 	const [rowSelection, setRowSelection] = createTableState<RowSelectionState>({});
-	const columnFilters = $derived(fromFilterMap(requestOptions?.filters));
+	const environmentFilterScope = $derived.by(() =>
+		columns
+			.find((col) => col.id === ENVIRONMENT_FILTER)
+			?.filterOptions?.map((option) => ({ id: String(option.value), name: option.label }))
+	);
+	const columnFilters = $derived(fromFilterMap(requestOptions?.filters, environmentFilterScope));
 	const serverSort = $derived(requestOptions?.sort);
 	let clientSortOverride = $state.raw<{
 		serverSort: SearchPaginationSortRequest['sort'];
@@ -172,7 +179,11 @@
 
 	const enablePersist = $derived(!!persistKey);
 	const getEffectiveLimit = () => requestOptions?.pagination?.limit ?? items?.pagination?.itemsPerPage ?? DEFAULT_LIMIT;
-	let prefs = $state<PersistedState<CompactTablePrefs> | null>(null);
+	const prefs = untrack(() =>
+		persistKey
+			? new PersistedState<CompactTablePrefs>(persistKey, { v: [], f: [], g: '', l: getEffectiveLimit() }, { syncTabs: false })
+			: null
+	);
 
 	const expandedRows = new SvelteSet<string>();
 
@@ -289,58 +300,6 @@
 	const canPrev = $derived(currentPage > 1);
 	const canNext = $derived(totalPages < 0 ? (items.pagination?.hasNextPage ?? false) : currentPage < totalPages);
 	const emptyFirstPage = $derived(items.pagination?.totalItems === 0 && currentPage === 1);
-
-	onMount(() => {
-		if (persistKey && !prefs) {
-			prefs = new PersistedState<CompactTablePrefs>(
-				persistKey,
-				{ v: [], f: [], g: '', l: getEffectiveLimit() },
-				{ syncTabs: false }
-			);
-		}
-
-		if (!enablePersist) {
-			preferencesReady = true;
-			return;
-		}
-		const snapshot = extractPersistedPreferences(prefs?.current, getEffectiveLimit());
-		if (snapshot.viewMode) viewMode = snapshot.viewMode;
-		if (!restoreAllPageSize && snapshot.limit === TABLE_PAGE_SIZE_ALL) {
-			snapshot.limit = DEFAULT_LIMIT;
-		}
-
-		const patchedVisibility = { ...columnVisibility };
-		applyHiddenPatch(patchedVisibility, snapshot.hiddenColumns);
-		columnVisibility = patchedVisibility;
-
-		const effectiveSearch = (requestOptions?.search ?? '').trim() || snapshot.search;
-		if (effectiveSearch !== globalFilter()) setGlobalFilter(effectiveSearch);
-
-		const persistedSort = snapshot.sort;
-		if (
-			persistedSort &&
-			(patchedVisibility[persistedSort.column] ?? defaultColumnVisibility[persistedSort.column]) === false &&
-			hiddenSortFallback
-		) {
-			snapshot.sort = hiddenSortFallback;
-			if (snapshot.sort !== persistedSort && prefs) prefs.current = { ...prefs.current, s: encodeSort(snapshot.sort) };
-		}
-		const restoredOptions = restoreTableRequestOptions(requestOptions, snapshot, getEffectiveLimit());
-		if (restoredOptions !== requestOptions) {
-			requestOptions = restoredOptions;
-		}
-
-		if (mobileFields.length && !Object.keys(mobileFieldVisibility).length) {
-			mobileFieldVisibility = buildMobileVisibility(mobileFields, snapshot.mobileVisibility);
-		}
-
-		if (snapshot.customSettings && Object.keys(snapshot.customSettings).length > 0) {
-			customSettings = { ...snapshot.customSettings };
-		}
-
-		preferencesReady = true;
-		persistCustomSettings(customSettings);
-	});
 
 	function updatePagination(patch: Partial<{ page: number; limit: number }>) {
 		const prev = requestOptions?.pagination ?? {
@@ -738,6 +697,52 @@
 
 	onDestroy(() => clearTimeout(persistTimeout));
 
+	function restorePreferences() {
+		if (!prefs) {
+			preferencesReady = true;
+			return;
+		}
+		const snapshot = extractPersistedPreferences(prefs.current, getEffectiveLimit());
+		if (snapshot.viewMode) viewMode = snapshot.viewMode;
+		if (!restoreAllPageSize && snapshot.limit === TABLE_PAGE_SIZE_ALL) {
+			snapshot.limit = DEFAULT_LIMIT;
+		}
+
+		const patchedVisibility = { ...columnVisibility };
+		applyHiddenPatch(patchedVisibility, snapshot.hiddenColumns);
+		columnVisibility = patchedVisibility;
+
+		const effectiveSearch = (requestOptions?.search ?? '').trim() || snapshot.search;
+		if (effectiveSearch !== globalFilter()) setGlobalFilter(effectiveSearch);
+
+		const persistedSort = snapshot.sort;
+		if (
+			persistedSort &&
+			(patchedVisibility[persistedSort.column] ?? defaultColumnVisibility[persistedSort.column]) === false &&
+			hiddenSortFallback
+		) {
+			snapshot.sort = hiddenSortFallback;
+			if (snapshot.sort !== persistedSort) prefs.current = { ...prefs.current, s: encodeSort(snapshot.sort) };
+		}
+		const restoredOptions = restoreTableRequestOptions(requestOptions, snapshot, getEffectiveLimit());
+		if (restoredOptions !== requestOptions) {
+			requestOptions = restoredOptions;
+		}
+
+		if (mobileFields.length && !Object.keys(mobileFieldVisibility).length) {
+			mobileFieldVisibility = buildMobileVisibility(mobileFields, snapshot.mobileVisibility);
+		}
+
+		if (snapshot.customSettings && Object.keys(snapshot.customSettings).length > 0) {
+			customSettings = { ...snapshot.customSettings };
+		}
+
+		preferencesReady = true;
+		persistCustomSettings(customSettings);
+	}
+
+	untrack(restorePreferences);
+
 	const mobileVirtualized = $derived(table.getRowModel().rows.length > 100);
 	const mobilePageScroll = $derived(isMobile.current && isNarrowViewport.current && !mobileVirtualized);
 
@@ -750,16 +755,96 @@
 		table.setGlobalFilter('');
 	}
 
-	const shellClass = $derived(unstyled ? 'flex h-full min-h-0 flex-col' : 'flex h-full min-h-0 flex-col gap-2');
+	const shellClass = $derived(unstyled ? 'flex h-full min-h-0 flex-col' : 'flex h-full min-h-0 flex-col gap-3');
 	const toolbarWrapClass = $derived(unstyled ? 'w-full shrink-0 border-b' : 'w-full shrink-0');
+
+	const showSkeleton = $derived(loading && !loadingState);
+	const failedEnvironments = $derived(items.failedEnvironments ?? []);
+	const excludedEnvironments = $derived(items.excludedEnvironments ?? []);
+	const hasTableIssues = $derived(failedEnvironments.length > 0 || excludedEnvironments.length > 0 || Boolean(refreshError));
+	const issuesPillLabel = $derived.by(() => {
+		if (failedEnvironments.length > 0) return m.count_unavailable({ count: failedEnvironments.length });
+		if (excludedEnvironments.length > 0) return m.count_not_shown({ count: excludedEnvironments.length });
+		return m.refresh_failed();
+	});
 </script>
 
 {#snippet RetryButton(retry: () => Promise<unknown>)}
 	<ArcaneButton
 		action="refresh"
+		size="sm"
 		customLabel={m.common_retry()}
+		class="h-7 px-2.5 text-xs"
 		onClickPromise={async () => handleApiResultWithCallbacks({ result: await tryCatch(retry()), message: m.common_failed() })}
 	/>
+{/snippet}
+
+{#snippet IssuesIndicatorSnippet()}
+	<Popover.Root>
+		<Popover.Trigger>
+			{#snippet child({ props })}
+				<ArcaneButton
+					{...props}
+					action="base"
+					tone="outline-warning"
+					size="sm"
+					icon={AlertIcon}
+					customLabel={issuesPillLabel}
+					class="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+				/>
+			{/snippet}
+		</Popover.Trigger>
+		<Popover.Content align="end" size="sm" class="w-80">
+			<div class="space-y-3">
+				{#if failedEnvironments.length > 0}
+					<div class="space-y-2">
+						<div class="flex items-center justify-between gap-2">
+							<div class="flex items-center gap-1.5 text-xs font-medium text-foreground">
+								<AlertIcon class="size-3.5 shrink-0 text-warning" />
+								<span>{m.unavailable_agents()}</span>
+							</div>
+							{#if onRetry}
+								{@render RetryButton(onRetry)}
+							{/if}
+						</div>
+						<ul class="space-y-1.5 text-xs">
+							{#each failedEnvironments as failure (failure.environment.id)}
+								<li class="rounded-md bg-muted/50 px-2.5 py-1.5">
+									<div class="font-medium text-foreground">{failure.environment.name}</div>
+									<div class="text-muted-foreground">{failure.message}</div>
+								</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
+
+				{#if refreshError}
+					<div class={cn('space-y-2', failedEnvironments.length > 0 && 'border-t border-border/60 pt-2.5')}>
+						<div class="flex items-start justify-between gap-2 text-xs text-muted-foreground">
+							<span>{m.containers_resource_refresh_failed({ message: extractApiErrorMessage(refreshError) })}</span>
+							{#if onRetry && failedEnvironments.length === 0}
+								{@render RetryButton(onRetry)}
+							{/if}
+						</div>
+					</div>
+				{/if}
+
+				{#if excludedEnvironments.length > 0}
+					<p
+						class={cn(
+							'text-xs text-muted-foreground',
+							(failedEnvironments.length > 0 || Boolean(refreshError)) && 'border-t border-border/60 pt-2.5'
+						)}
+					>
+						{m.all_environments_excluded({
+							count: excludedEnvironments.length,
+							limit: settingsStore.current?.allEnvironmentsLimit ?? 0
+						})}
+					</p>
+				{/if}
+			</div>
+		</Popover.Content>
+	</Popover.Root>
 {/snippet}
 
 {#snippet PaginationSnippet()}
@@ -776,7 +861,9 @@
 {/snippet}
 
 {#snippet EmptySnippet()}
-	{#if !isFiltered && emptyState}
+	{#if loading && loadingState}
+		{@render loadingState()}
+	{:else if !isFiltered && emptyState}
 		{@render emptyState()}
 	{:else}
 		<TableEmpty onClear={isFiltered ? resetFilters : undefined} />
@@ -796,7 +883,7 @@
 		{expandedRowContent}
 		{expandedRows}
 		onToggleRowExpanded={toggleRowExpanded}
-		{loading}
+		loading={showSkeleton}
 		virtualize={mobileVirtualized}
 		{selectedIdSet}
 		{selectionDisabled}
@@ -812,7 +899,7 @@
 		{#if !withoutSearch}
 			<div class={toolbarWrapClass}>
 				<DataTableToolbar
-					class={unstyled ? undefined : 'px-0'}
+					class={unstyled ? undefined : 'p-0'}
 					{table}
 					{selectedIds}
 					{selectionDisabled}
@@ -822,6 +909,7 @@
 					{onToggleMobileField}
 					{customViewOptions}
 					{customToolbarActions}
+					statusIndicator={hasTableIssues ? IssuesIndicatorSnippet : undefined}
 					{imageNameFilterOptions}
 					{wrapText}
 					onToggleWrapText={toggleWrapText}
@@ -834,52 +922,9 @@
 					onPageSizeChange={withoutPagination ? undefined : setPageSize}
 				/>
 			</div>
-		{/if}
-
-		{#if items.failedEnvironments?.length}
-			<div class="shrink-0 px-3 pt-3">
-				<Alert.Root variant="warning-subtle" size="sm" icon={AlertIcon}>
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<Alert.Description>
-							{m.all_environments_unavailable({
-								environments: items.failedEnvironments
-									.map(({ environment, message }) => `${environment.name} (${message})`)
-									.join(', ')
-							})}
-						</Alert.Description>
-						{#if onRetry}
-							{@render RetryButton(onRetry)}
-						{/if}
-					</div>
-				</Alert.Root>
-			</div>
-		{/if}
-
-		{#if refreshError}
-			<div class="shrink-0 px-3 pt-3">
-				<Alert.Root variant="warning-subtle" size="sm" icon={AlertIcon}>
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<Alert.Description>
-							{m.containers_resource_refresh_failed({ message: extractApiErrorMessage(refreshError) })}
-						</Alert.Description>
-						{#if onRetry}
-							{@render RetryButton(onRetry)}
-						{/if}
-					</div>
-				</Alert.Root>
-			</div>
-		{/if}
-
-		{#if items.excludedEnvironments?.length}
-			<div class="shrink-0 px-3 pt-3">
-				<Alert.Root variant="warning-subtle" size="sm" icon={AlertIcon}>
-					<Alert.Description>
-						{m.all_environments_excluded({
-							count: items.excludedEnvironments.length,
-							limit: settingsStore.current?.allEnvironmentsLimit ?? 0
-						})}
-					</Alert.Description>
-				</Alert.Root>
+		{:else if hasTableIssues}
+			<div class={cn('flex shrink-0 justify-end', unstyled && 'px-4 pt-2')}>
+				{@render IssuesIndicatorSnippet()}
 			</div>
 		{/if}
 
@@ -908,7 +953,7 @@
 					{expandedRowContent}
 					{expandedRows}
 					onToggleRowExpanded={toggleRowExpanded}
-					{loading}
+					loading={showSkeleton}
 					empty={EmptySnippet}
 				/>
 			</div>
@@ -940,7 +985,7 @@
 					{expandedRows}
 					onToggleRowExpanded={toggleRowExpanded}
 					scrollElement={desktopScrollEl}
-					{loading}
+					loading={showSkeleton}
 					{wrapText}
 					empty={EmptySnippet}
 				/>

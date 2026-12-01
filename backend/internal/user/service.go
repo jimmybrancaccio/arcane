@@ -23,7 +23,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 	kitfs "kit.getarcane.app/fs"
 	"kit.getarcane.app/normalization"
@@ -34,6 +34,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
+	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/sqlite"
 	"getarcane.dev/arcane/v3/pkg/validation"
@@ -230,6 +231,9 @@ func (s *UserService) GetUserByUsername(ctx context.Context, username string) (*
 }
 
 func (s *UserService) GetUserByID(ctx context.Context, id string) (*User, error) {
+	if parent, ok := ctx.Value(httpx.EnvironmentParentUserKey{}).(*User); ok && parent.ID == id {
+		return new(*parent), nil
+	}
 	return sqlite.FirstWhere[User](ctx, s.db.DB, common.ErrUserNotFound, "id = ?", id)
 }
 
@@ -312,6 +316,12 @@ func (s *UserService) UpdateUser(ctx context.Context, localUser *User, actorPerm
 		return nil, err
 	}
 	if err := validateCustomThemes(kit.FromPtr(localUser.Preferences.CustomThemes)); err != nil {
+		return nil, err
+	}
+	if err := validateTerminalChoices("terminalShells", kit.FromPtr(localUser.Preferences.TerminalShells)); err != nil {
+		return nil, err
+	}
+	if err := validateTerminalChoices("terminalUsers", kit.FromPtr(localUser.Preferences.TerminalUsers)); err != nil {
 		return nil, err
 	}
 	if layout := localUser.Preferences.DashboardLayout; layout != nil {
@@ -799,15 +809,58 @@ func (s *UserService) toUserResponseDto(ctx context.Context, u User) types.User 
 			dto.RoleAssignments[i] = types.RoleAssignmentSummary{
 				RoleID:        r.RoleID,
 				EnvironmentID: r.EnvironmentID,
+				ResourceType:  r.ResourceType,
+				ResourceID:    r.ResourceID,
 				Source:        r.Source,
 			}
+		}
+	}
+	if m := s.db.WithContext(ctx).Migrator(); m.HasTable("groups") && m.HasTable("group_members") {
+		var groups []types.UserGroupSummary
+		if err := s.db.WithContext(ctx).
+			Table("group_members AS gm").
+			Select("g.id AS id, g.name AS name, gm.source AS source").
+			Joins("INNER JOIN groups g ON g.id = gm.group_id").
+			Where("gm.user_id = ?", u.ID).
+			Order("g.name ASC, gm.source ASC").
+			Scan(&groups).Error; err != nil {
+			slog.ErrorContext(ctx, "failed to load user group memberships", "userId", u.ID, "error", err)
+		} else {
+			dto.Groups = groups
 		}
 	}
 	if ps, err := s.roleService.ResolvePermissions(ctx, u.ID); err == nil && ps != nil {
 		dto.IsGlobalAdmin = ps.IsGlobalAdmin()
 		dto.PermissionsByEnv = permissionSetToMap(ps)
+		dto.ResourcePermissions = resourcePermissionsToMap(ps)
 	}
 	return dto
+}
+
+func resourcePermissionsToMap(ps *authz.PermissionSet) map[string][]types.ResourceGrant {
+	if ps == nil || len(ps.PerResource) == 0 {
+		return nil
+	}
+	out := make(map[string][]types.ResourceGrant, len(ps.PerResource))
+	for envID, resources := range ps.PerResource {
+		grants := make([]types.ResourceGrant, 0, len(resources))
+		for key, perms := range resources {
+			list := slices.Collect(maps.Keys(perms))
+			slices.Sort(list)
+			grants = append(grants, types.ResourceGrant{ //exhaustruct:enforce
+				Type:        key.Type,
+				ID:          key.ID,
+				Permissions: list,
+			})
+		}
+		if len(grants) > 0 {
+			out[envID] = grants
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func permissionSetToMap(ps *authz.PermissionSet) map[string][]string {

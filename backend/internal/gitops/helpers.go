@@ -5,9 +5,10 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/project"
@@ -43,8 +44,9 @@ func validateDeploySource(sync project.GitOpsSync) error {
 	return nil
 }
 
-func normalizeSyncLimitSetting(value, defaultValue int) int {
-	return kit.Ternary(value < 0, defaultValue, value)
+func parseSyncLimit(raw string, defaultValue int) int {
+	v := kit.ParseOrDefault(raw, defaultValue, strconv.Atoi)
+	return kit.Ternary(v < 0, defaultValue, v)
 }
 
 func nullableTrimmedString(p *string) *string {

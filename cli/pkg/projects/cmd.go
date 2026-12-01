@@ -18,7 +18,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 
 	"getarcane.dev/cli/v3/internal/cmdutil"
@@ -110,6 +110,8 @@ func Command() *cobra.Command {
 		newTransferCmd(types.ProjectTransferModeMove),
 		newCreateCmd(),
 		newUpdateCmd(),
+		newExportCmd(),
+		newImportCmd(),
 	)
 	cmdutil.SetScope(cmdutil.ScopeResource, cmd)
 	return cmd

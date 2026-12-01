@@ -1,15 +1,20 @@
 package migrations
 
-import "github.com/pressly/goose/v3"
+import (
+	"context"
+	"database/sql"
+
+	"github.com/pressly/goose/v3"
+)
 
 const (
 	legacySecretSchema     = "EXISTS (SELECT 1 FROM legacy_secret_schema)"
 	dropLegacySecretSchema = "DROP TABLE legacy_secret_schema;"
-	v118SQLiteDetect       = `CREATE TEMP TABLE legacy_secret_schema AS SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources';
+	v129SQLiteDetect       = `CREATE TEMP TABLE legacy_secret_schema AS SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources';
 `
-	v118PostgresDetect = `CREATE TEMP TABLE legacy_secret_schema AS SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'secret_sources';
+	v129PostgresDetect = `CREATE TEMP TABLE legacy_secret_schema AS SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'secret_sources';
 `
-	v118Up = `
+	v129Up = `
 CREATE TABLE IF NOT EXISTS secret_sources (
  id TEXT PRIMARY KEY, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP,
  name TEXT NOT NULL UNIQUE, settings TEXT NOT NULL, credential TEXT NOT NULL,
@@ -31,7 +36,7 @@ CREATE INDEX IF NOT EXISTS idx_secret_bindings_environment_id ON secret_bindings
 CREATE INDEX IF NOT EXISTS idx_secret_bindings_owner ON secret_bindings(environment_id, owner_kind, owner_id);
 CREATE INDEX IF NOT EXISTS idx_secret_bindings_cluster ON secret_bindings(cluster_id, owner_kind, owner_id);
 `
-	v118SQLitePermissions = `
+	v129SQLitePermissions = `
 CREATE TEMP TABLE prior_permissions(permission TEXT PRIMARY KEY);
 INSERT INTO prior_permissions VALUES ('users:list'),
 ('users:read'),
@@ -292,7 +297,7 @@ GROUP BY source.api_key_id, source.environment_id;
 DROP TABLE prior_permissions;
 DROP TABLE source_permissions;
 `
-	v118PostgresPermissions = `
+	v129PostgresPermissions = `
 CREATE TEMP TABLE prior_permissions(permission TEXT PRIMARY KEY);
 INSERT INTO prior_permissions VALUES ('users:list'),
 ('users:read'),
@@ -550,20 +555,58 @@ GROUP BY source.api_key_id, source.environment_id;
 DROP TABLE prior_permissions;
 DROP TABLE source_permissions;
 `
-	v118SQLitePermissionsDown = `UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT LIKE 'secret-sources:%');
+	v129SQLitePermissionsDown = `UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT LIKE 'secret-sources:%');
 DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
-	v118PostgresPermissionsDown = `UPDATE roles SET permissions = permissions - 'secret-sources:read' - 'secret-sources:manage' - 'secret-sources:use';
+	v129PostgresPermissionsDown = `UPDATE roles SET permissions = permissions - 'secret-sources:read' - 'secret-sources:manage' - 'secret-sources:use';
 DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
-	v118Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
+	v129Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
+
+	v129SQLiteUniqueAPIKeyIndex   = `SELECT EXISTS (SELECT 1 FROM pragma_index_list('api_keys') WHERE name = 'idx_api_keys_key_hash' AND "unique" = 1)`
+	v129PostgresUniqueAPIKeyIndex = `SELECT EXISTS (
+		SELECT 1 FROM pg_index
+		WHERE indexrelid = to_regclass('idx_api_keys_key_hash') AND indrelid = 'api_keys'::regclass AND indisunique
+	)`
+	v129PostgresLegacyTimestamps = `SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'image_builds'
+		  AND column_name = 'created_at' AND data_type = 'timestamp without time zone'
+	)`
 )
 
 func init() {
-	// Fork databases that used version 117 for secrets still need the upstream job grants.
-	goose.AddMigrationContext(
-		run(
-			v118SQLiteDetect+v118Up+v118SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
-			v118PostgresDetect+v118Up+v118PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
-		),
-		run(v118SQLitePermissionsDown+v118Down, v118PostgresPermissionsDown+v118Down),
-	)
+	goose.AddMigrationContext(upSecretSources, run(v129SQLitePermissionsDown+v129Down, v129PostgresPermissionsDown+v129Down))
+}
+
+func upSecretSources(ctx context.Context, tx *sql.Tx) error {
+	// Fork 3.1.1 used migration 118 for secrets, so Goose may have skipped upstream schema hardening.
+	indexQuery := v129SQLiteUniqueAPIKeyIndex
+	if Dialect == goose.DialectPostgres {
+		indexQuery = v129PostgresUniqueAPIKeyIndex
+	}
+	var unique bool
+	if err := tx.QueryRowContext(ctx, indexQuery).Scan(&unique); err != nil {
+		return err
+	}
+	if !unique {
+		if _, err := tx.ExecContext(ctx, v118SQLiteUp); err != nil {
+			return err
+		}
+	}
+	if Dialect == goose.DialectPostgres {
+		var legacyTimestamps bool
+		if err := tx.QueryRowContext(ctx, v129PostgresLegacyTimestamps).Scan(&legacyTimestamps); err != nil {
+			return err
+		}
+		if legacyTimestamps {
+			if _, err := tx.ExecContext(ctx, v118PostgresTimestampsUp); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Older fork databases that used version 117 for secrets still need the upstream job grants.
+	return run(
+		v129SQLiteDetect+v129Up+v129SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+		v129PostgresDetect+v129Up+v129PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+	)(ctx, tx)
 }
