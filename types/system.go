@@ -135,10 +135,8 @@ type (
 	}
 
 	DiagnosticsCommand struct {
-		ID      string `json:"id"`
-		Type    string `json:"type"`
-		Name    string `json:"name,omitempty"`
-		Seconds int    `json:"seconds,omitempty"`
+		ID   string `json:"id"`
+		Type string `json:"type"`
 	}
 
 	DiagnosticsMessage struct {
@@ -146,9 +144,7 @@ type (
 		LeakReport *GoroutineLeakReport `json:"leakReport,omitempty"`
 		Type       string               `json:"type"`
 		ID         string               `json:"id,omitempty"`
-		Text       string               `json:"text,omitempty"`
 		Error      string               `json:"error,omitempty"`
-		Data       []byte               `json:"data,omitempty"`
 	}
 
 	DockerRunCommand struct {
@@ -328,10 +324,6 @@ type (
 		ManagerDigestAtStart  string             `json:"managerDigestAtStart"`
 		ManagerTargetVersion  string             `json:"managerTargetVersion"`
 		Results               []UpgradeJobResult `json:"results,omitempty"`
-	}
-
-	StartUpgradeJobRequest struct {
-		EnvironmentIDs []string `json:"environmentIds,omitempty" doc:"Environments to upgrade; empty upgrades every enabled environment"`
 	}
 
 	UpgradeProgressEvent struct {

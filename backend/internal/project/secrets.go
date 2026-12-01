@@ -7,7 +7,7 @@ import (
 	"maps"
 	"slices"
 
-	composetypes "github.com/compose-spec/compose-go/v2/types"
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
 
 	"kit.getarcane.app/docker/types"
 
@@ -25,7 +25,7 @@ func projectSecretEnvironment(ctx context.Context) projects.EnvMap {
 	return result.Environment
 }
 
-func applyProjectSecrets(ctx context.Context, model *composetypes.Project) {
+func applyProjectSecrets(ctx context.Context, model *composeTypes.Project) {
 	resolved, ok := ctx.Value(secretExecutionKey{}).(shared.SecretResolution)
 	if !ok || len(resolved.Hashes) == 0 {
 		return
@@ -34,12 +34,12 @@ func applyProjectSecrets(ctx context.Context, model *composetypes.Project) {
 		values := make(map[string]string)
 		maps.Copy(values, resolved.Environment)
 		maps.Copy(values, resolved.ServiceEnvironment[name])
-		env := make(composetypes.MappingWithEquals)
+		env := make(composeTypes.MappingWithEquals)
 		maps.Copy(env, service.Environment)
 		for key, value := range values {
 			env[key] = new(value)
 		}
-		labels := make(composetypes.Labels)
+		labels := make(composeTypes.Labels)
 		maps.Copy(labels, service.Labels)
 		encoded, _ := json.Marshal(slices.Sorted(maps.Keys(values)))
 		labels["getarcane.app/secret-keys"] = string(encoded)

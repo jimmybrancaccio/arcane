@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	composetypes "github.com/compose-spec/compose-go/v2/types"
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/go-units"
-	"github.com/moby/moby/api/types/registry"
-	"github.com/moby/moby/client"
+	mobyRegistry "github.com/moby/moby/api/types/registry"
+	mobyClient "github.com/moby/moby/client"
 
 	buildtypes "kit.getarcane.app/builds/types"
 )
@@ -41,6 +41,201 @@ type (
 		Name      string   `json:"name" required:"true" minLength:"1" doc:"Name of the project to create"`
 		ProjectID string   `json:"projectId,omitempty" format:"uuid" doc:"ID for the new project, chosen by the caller so it can recognize the project after an interrupted import"`
 		Tags      []string `json:"tags,omitempty" doc:"Project tags"`
+		Start     bool     `json:"start,omitempty" doc:"Deploy the project after the import"`
+	}
+
+	ExportProjectArchive struct {
+		Volumes     []string `json:"volumes,omitempty" doc:"Compose keys of the named and local external volumes whose data the export includes; empty exports only the project files"`
+		StopProject bool     `json:"stopProject,omitempty" doc:"Stop a running project while its volumes are exported and start it again afterwards"`
+	}
+
+	ProjectExportOptions struct {
+		Volumes []ProjectVolume `json:"volumes" doc:"The project's volumes; kind explains why external and driverOpts volumes cannot be included"`
+		Running bool            `json:"running" doc:"True when the project has running or restarting containers"`
+	}
+
+	ProjectVolumeKind string
+
+	ProjectVolume struct {
+		Labels       map[string]string `json:"labels,omitempty" doc:"Compose volume labels"`
+		DockerLabels map[string]string `json:"dockerLabels,omitempty" doc:"Docker labels of an included external volume, which an import recreates it with"`
+		Key          string            `json:"key" doc:"Volume key in the compose file"`
+		Name         string            `json:"name" doc:"Docker volume name"`
+		Kind         ProjectVolumeKind `json:"kind" enum:"named,external,driverOpts" doc:"named and local external volumes hold Docker-managed data; driverOpts and other external volumes do not"`
+		Driver       string            `json:"driver,omitempty" doc:"Compose volume driver"`
+		Archive      string            `json:"archive,omitempty" doc:"Path of the volume's data archive inside a project bundle; volumes naming one Docker volume share it"`
+		Included     bool              `json:"included" doc:"Whether the volume's data is included; by default named and local external volumes that exist are"`
+		Missing      bool              `json:"missing,omitempty" doc:"True when the volume has not been created in Docker yet, so it has no data to export"`
+		InUse        bool              `json:"inUse,omitempty" doc:"True when a running container that is not stopped mounts the volume, so its data may change during an export or backup"`
+		BackupStore  bool              `json:"backupStore,omitempty" doc:"True when the volume holds Arcane's local backups, which are never exported or backed up"`
+	}
+
+	ProjectManifestProject struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		ComposeName string `json:"composeName"`
+	}
+
+	ProjectManifest struct {
+		CreatedAt     time.Time              `json:"createdAt"`
+		Kind          string                 `json:"kind"`
+		ArcaneVersion string                 `json:"arcaneVersion"`
+		Project       ProjectManifestProject `json:"project"`
+		ProjectDirs   []string               `json:"projectDirs,omitempty" doc:"The project directory as configured and fully resolved, which links into it may name"`
+		Volumes       []ProjectVolume        `json:"volumes"`
+		FormatVersion int                    `json:"formatVersion"`
+		Consistent    bool                   `json:"consistent" doc:"True only when no project container ran, and no other running container mounted an included volume, while the volumes were copied"`
+		ExternalEnv   bool                   `json:"externalEnv,omitempty" doc:"True when the .env links outside the project directory and the backup stored its contents"`
+	}
+
+	CreateProjectBackupRequest struct {
+		StopContainers  *bool                   `json:"stopContainers,omitempty" doc:"Stop the project's running containers during the snapshot; other containers keep running; defaults to true"`
+		Destination     VolumeBackupDestination `json:"destination,omitempty" enum:"local,s3,local_s3" doc:"Where the backup is stored; defaults to local"`
+		S3DestinationID string                  `json:"s3DestinationId,omitempty" doc:"Saved S3 destination for s3 and local_s3"`
+		Volumes         []string                `json:"volumes,omitzero" doc:"Compose keys of the volumes to include; omitted means every volume that exists and keeps its data in Docker, empty means none"`
+	}
+
+	ProjectBackupVolume struct {
+		Key      string            `json:"key" doc:"Volume key in the compose file"`
+		Name     string            `json:"name" doc:"Docker volume name"`
+		Kind     ProjectVolumeKind `json:"kind,omitempty" enum:"named,external,driverOpts" doc:"How the compose file declares the volume; an external one keeps its name in a project restored as new"`
+		Included bool              `json:"included" doc:"Whether the volume's data is in the backup"`
+	}
+
+	ProjectBackup struct {
+		CreatedAt         time.Time               `json:"createdAt"`
+		CompletedAt       *time.Time              `json:"completedAt,omitempty"`
+		ActivityID        *string                 `json:"activityId,omitempty"`
+		RemoteAvailable   *bool                   `json:"remoteAvailable,omitempty" doc:"Whether S3 still holds the backup's snapshot; omitted when unknown"`
+		ID                string                  `json:"id"`
+		ProjectID         string                  `json:"projectId"`
+		ProjectName       string                  `json:"projectName"`
+		ComposeName       string                  `json:"composeName"`
+		Status            string                  `json:"status" enum:"running,succeeded,failed"`
+		Trigger           string                  `json:"trigger"`
+		Destination       VolumeBackupDestination `json:"destination"`
+		LocalSnapshotID   string                  `json:"localSnapshotId,omitempty"`
+		RemoteSnapshotID  string                  `json:"remoteSnapshotId,omitempty"`
+		S3DestinationID   string                  `json:"s3DestinationId,omitempty"`
+		S3DestinationName string                  `json:"s3DestinationName,omitempty"`
+		PolicyID          string                  `json:"policyId,omitempty" doc:"Backup policy that scheduled the backup"`
+		Error             string                  `json:"error,omitempty"`
+		Volumes           []ProjectBackupVolume   `json:"volumes"`
+		Size              int64                   `json:"size" doc:"Total size of the captured files"`
+		StoppedContainers bool                    `json:"stoppedContainers" doc:"Whether the project's containers were stopped for the snapshot"`
+		Files             bool                    `json:"files" doc:"Whether the backup includes the project files"`
+	}
+
+	ProjectBackupPolicy struct {
+		LastRun           *ProjectBackup `json:"lastRun,omitempty"`
+		ID                string         `json:"id"`
+		ProjectID         string         `json:"projectId"`
+		Schedule          string         `json:"schedule"`
+		S3DestinationID   string         `json:"s3DestinationId,omitempty"`
+		S3DestinationName string         `json:"s3DestinationName,omitempty"`
+		Volumes           []string       `json:"volumes,omitzero" doc:"Compose keys of the volumes to include; omitted means every volume that exists and keeps its data in Docker, empty means none"`
+		RetentionCount    int            `json:"retentionCount"`
+		Enabled           bool           `json:"enabled"`
+		StopContainers    bool           `json:"stopContainers"`
+		LocalEnabled      bool           `json:"localEnabled"`
+		S3Enabled         bool           `json:"s3Enabled"`
+	}
+
+	ProjectBackupPolicyCollection struct {
+		Policies    []ProjectBackupPolicy `json:"policies"`
+		S3Available bool                  `json:"s3Available"`
+	}
+
+	UpdateProjectBackupPolicy struct {
+		StopContainers *bool    `json:"stopContainers,omitempty" doc:"Stop the project's running containers during the snapshot; defaults to true"`
+		Volumes        []string `json:"volumes,omitzero" doc:"Compose keys of the volumes to include; omitted means every volume that exists and keeps its data in Docker, empty means none"`
+		UpdateBackupPolicy
+	}
+
+	UpdateProjectBackupPolicies struct {
+		Policies []UpdateProjectBackupPolicy `json:"policies"`
+	}
+
+	GlobalProjectBackupPolicy struct {
+		LastRun           *ProjectBackup            `json:"lastRun,omitempty"`
+		ID                string                    `json:"id"`
+		Schedule          string                    `json:"schedule"`
+		S3DestinationID   string                    `json:"s3DestinationId,omitempty"`
+		S3DestinationName string                    `json:"s3DestinationName,omitempty"`
+		SelectionMode     SystemVolumeSelectionMode `json:"selectionMode"`
+		ProjectIDs        []string                  `json:"projectIds" doc:"Projects the allowlist includes or the blocklist excludes; empty for all"`
+		VolumeSelection   SystemVolumeSelectionMode `json:"volumeSelectionMode" doc:"Which volumes of each project the backup includes; all includes every volume, including ones added later"`
+		Volumes           []GlobalProjectVolume     `json:"volumes" doc:"Volumes the volume allowlist includes or the volume blocklist excludes; empty for all"`
+		RetentionCount    int                       `json:"retentionCount" doc:"Backups kept per project; 0 keeps all"`
+		Enabled           bool                      `json:"enabled"`
+		StopContainers    bool                      `json:"stopContainers"`
+		LocalEnabled      bool                      `json:"localEnabled"`
+		S3Enabled         bool                      `json:"s3Enabled"`
+	}
+
+	GlobalProjectBackupPolicyCollection struct {
+		Policies []GlobalProjectBackupPolicy `json:"policies"`
+	}
+
+	UpdateGlobalProjectBackupPolicy struct {
+		StopContainers  *bool                     `json:"stopContainers,omitempty" doc:"Stop each project's running containers during its snapshot; defaults to true"`
+		SelectionMode   SystemVolumeSelectionMode `json:"selectionMode" enum:"all,allowlist,blocklist"`
+		ProjectIDs      []string                  `json:"projectIds" doc:"Projects the allowlist includes or the blocklist excludes; an empty allowlist backs up nothing"`
+		VolumeSelection SystemVolumeSelectionMode `json:"volumeSelectionMode,omitempty" enum:"all,allowlist,blocklist" doc:"Volumes of each project to include; defaults to all, even ones added later"`
+		Volumes         []GlobalProjectVolume     `json:"volumes,omitzero" doc:"Volumes the allowlist includes or the blocklist excludes; an empty allowlist keeps only files"`
+		UpdateBackupPolicy
+	}
+
+	UpdateGlobalProjectBackupPolicies struct {
+		Policies []UpdateGlobalProjectBackupPolicy `json:"policies"`
+	}
+
+	RunGlobalProjectBackupsRequest struct {
+		Policy   *GlobalProjectBackupPolicy `json:"policy,omitempty" doc:"Policy snapshot forwarded by the manager when running on a remote agent"`
+		PolicyID string                     `json:"policyId"`
+	}
+
+	GlobalProjectBackupOption struct {
+		EnvironmentTag
+		ID        string          `json:"id"`
+		Name      string          `json:"name"`
+		Volumes   []ProjectVolume `json:"volumes" doc:"Volumes a backup of the project can include, with ones not created yet marked missing"`
+		Available bool            `json:"available"`
+	}
+
+	GlobalProjectVolume struct {
+		EnvironmentID string `json:"environmentId,omitempty" doc:"Environment owning the project; empty matches the local environment"`
+		ProjectID     string `json:"projectId" minLength:"1"`
+		Key           string `json:"key" minLength:"1" doc:"Volume key in the project's compose file"`
+	}
+
+	RestoreProjectBackupRequest struct {
+		Files    *bool    `json:"files,omitempty" doc:"Restore the project files; defaults to whether the backup includes them"`
+		Redeploy *bool    `json:"redeploy,omitempty" doc:"Deploy the project after the restore, which requires projects:deploy; defaults to true when it runs"`
+		Volumes  []string `json:"volumes,omitzero" doc:"Compose keys of the backup's volumes to restore; omitted means every volume the backup includes, empty means none"`
+	}
+
+	RestoreProjectBackupAsNewRequest struct {
+		Name                 string   `json:"name" required:"true" minLength:"1" doc:"Name of the project to create"`
+		Volumes              []string `json:"volumes,omitzero" doc:"Compose keys of the volumes to restore into new volumes; omitted means every included volume except external ones"`
+		Start                bool     `json:"start,omitempty" doc:"Deploy the new project after the restore, which requires projects:deploy"`
+		ShareExternalVolumes bool     `json:"shareExternalVolumes,omitempty" doc:"Let the new project share unrestored external volumes and bind mounts into the original project's folder"`
+	}
+
+	ProjectBackupRestore struct {
+		Report      func(ctx context.Context, message string)
+		ProjectID   string
+		BackupID    string
+		ProjectPath string
+		Volumes     []ProjectBackupRestoreVolume
+		LockVolumes bool
+		OwnEnv      bool
+	}
+
+	ProjectBackupRestoreVolume struct {
+		Key      string `json:"key"`
+		Snapshot string `json:"snapshot"`
+		Name     string `json:"name"`
 	}
 
 	ProjectTransferMode string
@@ -102,6 +297,8 @@ type (
 		Primary       bool   `json:"primary"`
 		Enabled       bool   `json:"enabled"`
 		Exists        bool   `json:"exists"`
+		// NotMounted is set when Arcane runs in a container and the directory sits on none of its mounts.
+		NotMounted bool `json:"notMounted,omitempty"`
 	}
 
 	ProjectTagSource string
@@ -117,6 +314,11 @@ type (
 	ProjectTagOption struct {
 		Name  string          `json:"name"`
 		Color ProjectTagColor `json:"color"`
+	}
+
+	ProjectURL struct {
+		URL   string `json:"url"`
+		Label string `json:"label,omitempty"`
 	}
 
 	ProjectReference struct {
@@ -154,7 +356,7 @@ type (
 	ProjectRuntimeService struct {
 		ContainerLabels  map[string]string           `json:"-"`
 		Health           *string                     `json:"health,omitempty"`
-		ServiceConfig    *composetypes.ServiceConfig `json:"serviceConfig,omitempty"`
+		ServiceConfig    *composeTypes.ServiceConfig `json:"serviceConfig,omitempty"`
 		ImageID          string                      `json:"-"`
 		Name             string                      `json:"name"`
 		Image            string                      `json:"image"`
@@ -272,12 +474,12 @@ type (
 
 		ComposeFiles    []string                     `json:"composeFiles,omitempty" readOnly:"true"`
 		RuntimeServices []ProjectRuntimeService      `json:"runtimeServices,omitempty" readOnly:"true"`
-		Services        []composetypes.ServiceConfig `json:"services,omitempty" readOnly:"true"`
+		Services        []composeTypes.ServiceConfig `json:"services,omitempty" readOnly:"true"`
 		Jobs            []ProjectJob                 `json:"jobs,omitempty" readOnly:"true"`
 		ComposeName     string                       `json:"composeName,omitempty" readOnly:"true"`
-		Volumes         composetypes.Volumes         `json:"volumes,omitempty" readOnly:"true"`
-		Networks        composetypes.Networks        `json:"networks,omitempty" readOnly:"true"`
-		URLs            []string                     `json:"urls,omitempty" readOnly:"true"`
+		Volumes         composeTypes.Volumes         `json:"volumes,omitempty" readOnly:"true"`
+		Networks        composeTypes.Networks        `json:"networks,omitempty" readOnly:"true"`
+		URLs            []ProjectURL                 `json:"urls,omitempty" readOnly:"true"`
 		IncludeFiles    []ProjectIncludeFile         `json:"includeFiles,omitempty" readOnly:"true"`
 		RunningCount    int                          `json:"runningCount" readOnly:"true"`
 		ServiceCount    int                          `json:"serviceCount" readOnly:"true"`
@@ -287,6 +489,12 @@ type (
 		HasBuildDirective bool `json:"hasBuildDirective,omitzero" readOnly:"true"`
 		RedeployDisabled  bool `json:"redeployDisabled,omitzero" readOnly:"true"`
 		EnvFileExists     bool `json:"envFileExists,omitzero" readOnly:"true"`
+	}
+
+	ProjectDestroyOptions struct {
+		RemoveFiles    bool
+		RemoveVolumes  bool
+		KeepContainers bool
 	}
 
 	ProjectDestroy struct {
@@ -314,7 +522,7 @@ type (
 	}
 
 	VolumeSourcePathMapper interface {
-		TranslateVolumeSources(project *composetypes.Project, translateFileResources bool) error
+		TranslateVolumeSources(project *composeTypes.Project, translateFileResources bool) error
 		ContainerToHost(containerPath string) (hostPath string, mapped bool, err error)
 	}
 
@@ -346,9 +554,9 @@ type (
 	ComposeDeployment struct {
 		Progress          io.Writer
 		Options           *ProjectDeployOptions
-		AuthConfigs       map[string]registry.AuthConfig
+		AuthConfigs       map[string]mobyRegistry.AuthConfig
 		PreDeploy         func(context.Context) error
-		Load              func(context.Context) (*composetypes.Project, error)
+		Load              func(context.Context) (*composeTypes.Project, error)
 		ResolveImages     func(context.Context) (ComposeImageOperations, error)
 		Recover           func(context.Context)
 		ProjectID         string
@@ -361,8 +569,8 @@ type (
 
 	ComposeServiceUpdate struct {
 		Progress              io.Writer
-		Project               *composetypes.Project
-		AuthConfigs           map[string]registry.AuthConfig
+		Project               *composeTypes.Project
+		AuthConfigs           map[string]mobyRegistry.AuthConfig
 		RestoreBeforeMutation func(context.Context)
 		Recover               func(context.Context)
 		Images                ComposeImageOperations
@@ -375,13 +583,13 @@ type (
 	}
 
 	ComposeTarget struct {
-		Project    *composetypes.Project
+		Project    *composeTypes.Project
 		DockerHost string
 		Services   []string
 	}
 
 	ComposeUpOptions struct {
-		AuthConfigs map[string]registry.AuthConfig
+		AuthConfigs map[string]mobyRegistry.AuthConfig
 		ComposeTarget
 		WaitTimeout     time.Duration
 		RemoveOrphans   bool
@@ -390,7 +598,7 @@ type (
 	}
 
 	ComposeCreateOptions struct {
-		AuthConfigs map[string]registry.AuthConfig
+		AuthConfigs map[string]mobyRegistry.AuthConfig
 		ComposeTarget
 	}
 
@@ -405,8 +613,8 @@ type (
 	}
 
 	ComposeRunJobOptions struct {
-		AuthConfigs map[string]registry.AuthConfig
-		Project     *composetypes.Project
+		AuthConfigs map[string]mobyRegistry.AuthConfig
+		Project     *composeTypes.Project
 		DockerHost  string
 		Job         string
 		Timeout     time.Duration
@@ -419,11 +627,11 @@ type (
 	}
 
 	ComposeCoordinator interface {
-		Deploy(ctx context.Context, request ComposeDeployment) (*composetypes.Project, error)
+		Deploy(ctx context.Context, request ComposeDeployment) (*composeTypes.Project, error)
 		UpdateServices(ctx context.Context, request ComposeServiceUpdate) error
-		PullServices(ctx context.Context, model *composetypes.Project, services []string, operations ComposeImageOperations, progress io.Writer) error
-		EnsureImagesPresent(ctx context.Context, model *composetypes.Project, progress io.Writer, operations ComposeImageOperations) error
-		BuildServices(ctx context.Context, projectID string, model *composetypes.Project, options ProjectBuildOptions, progress io.Writer, operations ComposeImageOperations) error
+		PullServices(ctx context.Context, model *composeTypes.Project, services []string, operations ComposeImageOperations, progress io.Writer) error
+		EnsureImagesPresent(ctx context.Context, model *composeTypes.Project, progress io.Writer, operations ComposeImageOperations) error
+		BuildServices(ctx context.Context, projectID string, model *composeTypes.Project, options ProjectBuildOptions, progress io.Writer, operations ComposeImageOperations) error
 	}
 
 	runtimeServiceAlias ProjectRuntimeService
@@ -456,10 +664,13 @@ type (
 	}
 
 	ComposeIdentity struct {
-		ComposeProjectName  *string
-		ResolvedProjectName string
-		ServiceCount        int
-		ExplicitProjectName bool
+		ComposeProjectName       *string
+		ResolvedProjectName      string
+		ComposeFile              string
+		ProjectTags              []ProjectTagOption
+		ServiceCount             int
+		ExplicitProjectName      bool
+		ProjectTagsAuthoritative bool
 	}
 
 	ProjectRenameJournal struct {
@@ -486,12 +697,13 @@ type (
 	}
 
 	ProjectRenameRecoveryOperations struct {
-		Docker               func(context.Context, bool) (*client.Client, error)
-		WriteJournal         func(context.Context, *ProjectRenameJournal, string) error
-		ClearJournal         func(context.Context, string) error
-		ClearRollbackCleanup func(context.Context, string) error
-		RestoreState         func(context.Context, *ProjectRenameJournal) error
-		WriteRollbackCleanup func(context.Context, *ProjectRenameJournal) error
+		Docker                func(context.Context, bool) (*mobyClient.Client, error)
+		InvalidateVolumeUsage func(*mobyClient.Client)
+		WriteJournal          func(context.Context, *ProjectRenameJournal, string) error
+		ClearJournal          func(context.Context, string) error
+		ClearRollbackCleanup  func(context.Context, string) error
+		RestoreState          func(context.Context, *ProjectRenameJournal) error
+		WriteRollbackCleanup  func(context.Context, *ProjectRenameJournal) error
 	}
 
 	ProjectWorkspaceUpdateManifest struct {
@@ -554,10 +766,22 @@ const (
 	ProjectTransferVolumeDataExternal                             = "volume_data_external"
 	ProjectTransferComposeInvalid                                 = "compose_invalid"
 	ProjectTransferVolumeMissing                                  = "volume_missing"
+	ProjectTransferVolumeShared                                   = "volume_shared"
+	ProjectTransferTargetSpace                                    = "target_space"
+	ProjectTransferVolumeBackupStore                              = "volume_backup_store"
+
+	ProjectVolumeNamed      ProjectVolumeKind = "named"
+	ProjectVolumeExternal   ProjectVolumeKind = "external"
+	ProjectVolumeDriverOpts ProjectVolumeKind = "driverOpts"
+
+	ProjectManifestFormatVersion = 1
+	ProjectManifestKindExport    = "export"
+	ProjectManifestKindBackup    = "backup"
+	ProjectBundleExtension       = ".arcane.tar.gz"
 )
 
 var composeUnmarshalers = json.JoinUnmarshalers(
-	json.UnmarshalFromFunc(func(decoder *jsontext.Decoder, value *composetypes.UnitBytes) error {
+	json.UnmarshalFromFunc(func(decoder *jsontext.Decoder, value *composeTypes.UnitBytes) error {
 		token, err := decoder.ReadToken()
 		if err != nil {
 			return err
@@ -571,7 +795,7 @@ var composeUnmarshalers = json.JoinUnmarshalers(
 			if parseMemoryErr != nil {
 				return parseMemoryErr
 			}
-			*value = composetypes.UnitBytes(parsed)
+			*value = composeTypes.UnitBytes(parsed)
 			return nil
 		case jsontext.KindNumber:
 			raw := token.String()
@@ -586,7 +810,7 @@ var composeUnmarshalers = json.JoinUnmarshalers(
 					return fmt.Errorf("invalid UnitBytes value %q", raw)
 				}
 			}
-			*value = composetypes.UnitBytes(parsed)
+			*value = composeTypes.UnitBytes(parsed)
 			return nil
 		case jsontext.KindInvalid, jsontext.KindFalse, jsontext.KindTrue,
 			jsontext.KindBeginObject, jsontext.KindEndObject,
@@ -596,7 +820,7 @@ var composeUnmarshalers = json.JoinUnmarshalers(
 
 		return fmt.Errorf("unsupported JSON kind %s for UnitBytes", token.Kind())
 	}),
-	json.UnmarshalFromFunc(func(decoder *jsontext.Decoder, value *composetypes.UlimitsConfig) error {
+	json.UnmarshalFromFunc(func(decoder *jsontext.Decoder, value *composeTypes.UlimitsConfig) error {
 		if decoder.PeekKind() != jsontext.KindNumber {
 			return errors.ErrUnsupported
 		}

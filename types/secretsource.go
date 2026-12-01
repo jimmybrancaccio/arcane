@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/moby/moby/api/types/swarm"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
 )
 
 type (
@@ -109,7 +109,7 @@ type (
 	}
 	SwarmSecretHooks struct {
 		Resolve func(context.Context, SecretOwner) (SecretResolution, error)
-		Prepare func(context.Context, swarm.ServiceSpec, SecretResolution) (swarm.ServiceSpec, error)
+		Prepare func(context.Context, mobySwarm.ServiceSpec, SecretResolution) (mobySwarm.ServiceSpec, error)
 		Record  func(context.Context, SecretOwner, SecretResolution) error
 	}
 	SecretRuntime interface {

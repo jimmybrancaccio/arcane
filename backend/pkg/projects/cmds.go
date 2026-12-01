@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	composetypes "github.com/compose-spec/compose-go/v2/types"
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/client"
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyClient "github.com/moby/moby/client"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/docker"
 
 	"getarcane.dev/arcane/v3/pkg/activity"
@@ -58,6 +58,21 @@ func ComposeRestart(ctx context.Context, target types.ComposeTarget) error {
 		Project:  target.Project,
 		Services: target.Services,
 	})
+}
+
+// ComposeStart starts the services' existing containers, leaving their dependencies as they are.
+func ComposeStart(ctx context.Context, target types.ComposeTarget) error {
+	selected, err := SelectServices(target.Project, target.Services, composeTypes.IgnoreDependencies)
+	if err != nil {
+		return err
+	}
+	composeCtx, c, done, err := openCompose(ctx, ClientConfig{DockerHost: target.DockerHost})
+	if err != nil {
+		return err
+	}
+	defer done()
+
+	return c.svc.Start(composeCtx, selected.Name, api.StartOptions{Project: selected})
 }
 
 func ComposeStop(ctx context.Context, target types.ComposeTarget) error {
@@ -216,7 +231,7 @@ func ComposeLogs(ctx context.Context, dockerHost, projectName string, out io.Wri
 	})
 }
 
-func ListGlobalComposeContainers(ctx context.Context, dockerClient client.APIClient, dockerHost string) ([]container.Summary, error) {
+func ListGlobalComposeContainers(ctx context.Context, dockerClient mobyClient.APIClient, dockerHost string) ([]mobyContainer.Summary, error) {
 	cli := dockerClient
 	if cli == nil {
 		c, err := plainComposeClient(dockerHost)
@@ -226,10 +241,10 @@ func ListGlobalComposeContainers(ctx context.Context, dockerClient client.APICli
 		cli = c.dockerCli.Client()
 	}
 
-	filter := make(client.Filters)
+	filter := make(mobyClient.Filters)
 	filter = filter.Add("label", "com.docker.compose.project")
 
-	listResult, err := cli.ContainerList(ctx, client.ContainerListOptions{
+	listResult, err := cli.ContainerList(ctx, mobyClient.ContainerListOptions{
 		All:     true,
 		Filters: filter,
 	})
@@ -242,7 +257,7 @@ func ListGlobalComposeContainers(ctx context.Context, dockerClient client.APICli
 
 func FindComposeServiceContainerID(ctx context.Context, dockerHost, projectName, serviceName string) (string, error) {
 	containers, err := ComposePs(ctx, types.ComposePsOptions{
-		Project:    &composetypes.Project{Name: projectName},
+		Project:    &composeTypes.Project{Name: projectName},
 		DockerHost: dockerHost,
 		Services:   []string{serviceName},
 		All:        true,
@@ -263,11 +278,11 @@ func FindComposeServiceContainerID(ctx context.Context, dockerHost, projectName,
 	return firstMatch, nil
 }
 
-func FindComposeReplica(containers []container.Summary, labels map[string]string) (container.Summary, bool) {
+func FindComposeReplica(containers []mobyContainer.Summary, labels map[string]string) (mobyContainer.Summary, bool) {
 	projectName := docker.ComposeProjectLabel(labels)
 	serviceName := docker.ComposeServiceLabel(labels)
 	if projectName == "" || serviceName == "" {
-		return container.Summary{}, false
+		return mobyContainer.Summary{}, false
 	}
 	number := strings.TrimSpace(labels[api.ContainerNumberLabel])
 	for _, candidate := range containers {
@@ -279,7 +294,7 @@ func FindComposeReplica(containers []container.Summary, labels map[string]string
 		}
 		return candidate, true
 	}
-	return container.Summary{}, false
+	return mobyContainer.Summary{}, false
 }
 
 func FormatPorts(publishers []api.PortPublisher) []string {
@@ -294,7 +309,7 @@ func FormatPorts(publishers []api.PortPublisher) []string {
 	return ports
 }
 
-func FormatDockerPorts(ports []container.PortSummary) []string {
+func FormatDockerPorts(ports []mobyContainer.PortSummary) []string {
 	var res []string
 	for _, p := range ports {
 		if p.PublicPort == 0 {

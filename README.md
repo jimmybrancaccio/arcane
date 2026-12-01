@@ -39,6 +39,8 @@ The manager holds Infisical credentials and resolves values for local Docker and
 
 Drift checks run every five minutes. Automatic rollout is disabled by default and skips stopped workloads; otherwise, use **Apply secret changes**. A failed automatic attempt requires manual retry or a subsequent secret change. Review service rollout status after applying changes.
 
+Before upgrading from the patched 3.1.1 release, back up the Arcane database. To roll back to the older patched image, restore that pre-upgrade database backup before starting the older image.
+
 This implementation adapts the Infisical work from [goodelyfe/arcane](https://github.com/goodelyfe/arcane/tree/30229db65f9a51d0f5675acb21e829154a73d6c3). Dockhand's workflow informed the interface behavior; its implementation was not copied.
 
 ## Sponsors

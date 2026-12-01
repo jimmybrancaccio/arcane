@@ -11,7 +11,7 @@ import (
 	"github.com/labstack/echo/v5"
 	"go.uber.org/fx"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 
 	"getarcane.dev/arcane/v3/internal/config"
@@ -64,8 +64,8 @@ var agentConnectionChanges = map[agent.ConnectionState]agentConnectionChange{
 		status:      environment.EnvironmentStatusError,
 		eventType:   event.EventTypeEnvironmentDisconnect,
 		severity:    event.EventSeverityWarning,
-		title:       "Agent Not Responding",
-		description: "Agent for environment '%s' stopped renewing its readiness lease",
+		title:       "Agent Readiness Unresponsive",
+		description: "Agent for environment '%s' is connected, but its readiness check is not responding (its Docker daemon may be down or slow)",
 	},
 	agent.ConnectionStateOffline: {
 		status:      environment.EnvironmentStatusOffline,
@@ -95,7 +95,7 @@ func newTunnelServer(p TunnelServerParams) *agent.TunnelServer {
 			return handleAgentEvent(ctx, envID, evt, p.EventService, p.NotificationService)
 		},
 		StreamWindowMiB: func() int {
-			return p.SettingsService.GetSettingsOrDefaults(p.Context).AgentTunnelStreamWindowMb.AsInt()
+			return p.SettingsService.GetSettingsConfig().AgentTunnelStreamWindowMb.AsInt()
 		},
 	})
 

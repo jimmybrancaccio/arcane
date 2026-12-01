@@ -11,17 +11,18 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/moby/moby/api/types/swarm"
-	"github.com/moby/moby/client"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/types/v3"
 )
 
 func (s *SwarmService) resolveSecrets(ctx context.Context, owner types.SecretOwner) (types.SecretResolution, error) {
-	info, err := s.dockerService.Call(ctx, func(ctx context.Context, c *client.Client) (client.SystemInfoResult, error) {
-		return c.Info(ctx, client.InfoOptions{})
+	info, err := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, c *mobyClient.Client) (mobyClient.SystemInfoResult, error) {
+		return c.Info(ctx, mobyClient.InfoOptions{})
 	})
 	if err != nil {
 		return types.SecretResolution{}, err
@@ -30,7 +31,7 @@ func (s *SwarmService) resolveSecrets(ctx context.Context, owner types.SecretOwn
 	return s.secretRuntime.ResolveSecrets(ctx, owner)
 }
 
-func (s *SwarmService) prepareSecretSpec(ctx context.Context, spec swarm.ServiceSpec, resolved types.SecretResolution) (swarm.ServiceSpec, error) {
+func (s *SwarmService) prepareSecretSpec(ctx context.Context, spec mobySwarm.ServiceSpec, resolved types.SecretResolution) (mobySwarm.ServiceSpec, error) {
 	if len(resolved.Hashes) == 0 {
 		return spec, nil
 	}
@@ -60,7 +61,7 @@ func (s *SwarmService) prepareSecretSpec(ctx context.Context, spec swarm.Service
 	container.Labels = labels
 	var previousFiles []string
 	_ = json.Unmarshal([]byte(container.Labels["getarcane.app/secret-files"]), &previousFiles)
-	container.Secrets = slices.DeleteFunc(container.Secrets, func(reference *swarm.SecretReference) bool {
+	container.Secrets = slices.DeleteFunc(container.Secrets, func(reference *mobySwarm.SecretReference) bool {
 		return reference.File != nil && slices.Contains(previousFiles, reference.File.Name)
 	})
 	providedTargets := make(map[string]bool)
@@ -69,7 +70,7 @@ func (s *SwarmService) prepareSecretSpec(ctx context.Context, spec swarm.Service
 			continue
 		}
 		if file.Version == "" {
-			return swarm.ServiceSpec{}, errors.New("secret file version is missing")
+			return mobySwarm.ServiceSpec{}, errors.New("secret file version is missing")
 		}
 		if providedTargets[file.Name] {
 			continue
@@ -79,18 +80,18 @@ func (s *SwarmService) prepareSecretSpec(ctx context.Context, spec swarm.Service
 		name := "arcane-infisical-" + hex.EncodeToString(digest[:16])
 		secret, err := s.secrets.Materialize(
 			ctx,
-			types.SwarmSecret{Spec: swarm.SecretSpec{Annotations: swarm.Annotations{Name: name, Labels: map[string]string{"getarcane.app/infisical": "true"}}, Data: []byte(file.Value)}},
+			types.SwarmSecret{Spec: mobySwarm.SecretSpec{Annotations: mobySwarm.Annotations{Name: name, Labels: map[string]string{"getarcane.app/infisical": "true"}}, Data: []byte(file.Value)}},
 		)
 		if err != nil {
-			return swarm.ServiceSpec{}, err
+			return mobySwarm.ServiceSpec{}, err
 		}
-		container.Secrets = slices.DeleteFunc(container.Secrets, func(ref *swarm.SecretReference) bool { return ref.File != nil && ref.File.Name == file.Name })
+		container.Secrets = slices.DeleteFunc(container.Secrets, func(ref *mobySwarm.SecretReference) bool { return ref.File != nil && ref.File.Name == file.Name })
 		container.Secrets = append(
 			container.Secrets,
-			&swarm.SecretReference{
+			&mobySwarm.SecretReference{
 				SecretID:   secret.ID,
 				SecretName: name,
-				File:       &swarm.SecretReferenceFileTarget{Name: file.Name, UID: file.UID, GID: file.GID, Mode: fs.FileMode(file.Mode)},
+				File:       &mobySwarm.SecretReferenceFileTarget{Name: file.Name, UID: file.UID, GID: file.GID, Mode: fs.FileMode(file.Mode)},
 			},
 		)
 	}
@@ -108,18 +109,18 @@ func (s *SwarmService) ApplySecretBindings(ctx context.Context, owner types.Secr
 	if err != nil {
 		return err
 	}
-	var services []swarm.Service
+	var services []mobySwarm.Service
 	if owner.Kind == "stack" {
-		listed, listErr := s.dockerService.Call(ctx, func(ctx context.Context, c *client.Client) (client.ServiceListResult, error) {
-			return c.ServiceList(ctx, client.ServiceListOptions{Filters: make(client.Filters).Add("label", types.SwarmStackNamespaceLabel+"="+owner.ID)})
+		listed, listErr := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ServiceListResult, error) {
+			return c.ServiceList(ctx, mobyClient.ServiceListOptions{Filters: make(mobyClient.Filters).Add("label", types.SwarmStackNamespaceLabel+"="+owner.ID)})
 		})
 		if listErr != nil {
 			return listErr
 		}
 		services = listed.Items
 	} else {
-		inspected, inspectErr := s.dockerService.Call(ctx, func(ctx context.Context, c *client.Client) (client.ServiceInspectResult, error) {
-			return c.ServiceInspect(ctx, owner.ID, client.ServiceInspectOptions{})
+		inspected, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
+			return c.ServiceInspect(ctx, owner.ID, mobyClient.ServiceInspectOptions{})
 		})
 		if inspectErr != nil {
 			return inspectErr
@@ -131,8 +132,8 @@ func (s *SwarmService) ApplySecretBindings(ctx context.Context, owner types.Secr
 		if prepareErr != nil {
 			return prepareErr
 		}
-		if _, updateErr := s.dockerService.Call(ctx, func(ctx context.Context, c *client.Client) (client.ServiceUpdateResult, error) {
-			return c.ServiceUpdate(ctx, service.ID, client.ServiceUpdateOptions{Spec: spec, Version: service.Version, RegistryAuthFrom: swarm.RegistryAuthFromSpec})
+		if _, updateErr := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ServiceUpdateResult, error) {
+			return c.ServiceUpdate(ctx, service.ID, mobyClient.ServiceUpdateOptions{Spec: spec, Version: service.Version, RegistryAuthFrom: mobySwarm.RegistryAuthFromSpec})
 		}); updateErr != nil {
 			return updateErr
 		}
@@ -141,10 +142,10 @@ func (s *SwarmService) ApplySecretBindings(ctx context.Context, owner types.Secr
 }
 
 func (s *SwarmService) SecretWorkloadRunning(ctx context.Context, owner types.SecretOwner) (bool, error) {
-	filter := make(client.Filters)
+	filter := make(mobyClient.Filters)
 	if owner.Kind == "stack" {
-		services, err := s.dockerService.Call(ctx, func(ctx context.Context, c *client.Client) (client.ServiceListResult, error) {
-			return c.ServiceList(ctx, client.ServiceListOptions{Filters: make(client.Filters).Add("label", types.SwarmStackNamespaceLabel+"="+owner.ID)})
+		services, err := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ServiceListResult, error) {
+			return c.ServiceList(ctx, mobyClient.ServiceListOptions{Filters: make(mobyClient.Filters).Add("label", types.SwarmStackNamespaceLabel+"="+owner.ID)})
 		})
 		if err != nil {
 			return false, err
@@ -158,11 +159,11 @@ func (s *SwarmService) SecretWorkloadRunning(ctx context.Context, owner types.Se
 	} else {
 		filter = filter.Add("service", owner.ID)
 	}
-	tasks, err := s.dockerService.Call(ctx, func(ctx context.Context, c *client.Client) (client.TaskListResult, error) {
-		return c.TaskList(ctx, client.TaskListOptions{Filters: filter})
+	tasks, err := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, c *mobyClient.Client) (mobyClient.TaskListResult, error) {
+		return c.TaskList(ctx, mobyClient.TaskListOptions{Filters: filter})
 	})
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(tasks.Items, func(task swarm.Task) bool { return task.Status.State == swarm.TaskStateRunning }), nil
+	return slices.ContainsFunc(tasks.Items, func(task mobySwarm.Task) bool { return task.Status.State == mobySwarm.TaskStateRunning }), nil
 }

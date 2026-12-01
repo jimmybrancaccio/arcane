@@ -9,17 +9,15 @@ import (
 	"testing"
 
 	"github.com/libtnb/sqlite"
-	"github.com/moby/moby/api/types/swarm"
-	"github.com/moby/moby/client"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"kit.getarcane.app/docker/streams/bus"
-
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/docker"
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/types/v3"
 )
@@ -45,23 +43,26 @@ func (*infisicalTestRuntime) SecretVariableNames(context.Context, types.SecretOw
 }
 
 func TestInfisicalEnvironmentPreservesUnrelatedServiceConfiguration(t *testing.T) {
-	spec := swarm.ServiceSpec{
-		Annotations: swarm.Annotations{Name: "example_api", Labels: map[string]string{types.SwarmStackNamespaceLabel: "example"}},
-		TaskTemplate: swarm.TaskSpec{ContainerSpec: &swarm.ContainerSpec{
+	spec := mobySwarm.ServiceSpec{
+		Annotations: mobySwarm.Annotations{Name: "example_api", Labels: map[string]string{types.SwarmStackNamespaceLabel: "example"}},
+		TaskTemplate: mobySwarm.TaskSpec{ContainerSpec: &mobySwarm.ContainerSpec{
 			Image: "example:latest", Env: []string{"KEEP=unchanged", "PASSWORD=old", "REMOVED=old"}, Labels: map[string]string{"getarcane.app/secret-keys": `["PASSWORD","REMOVED"]`},
 		}},
 	}
-	var updated swarm.ServiceSpec
+	var updated mobySwarm.ServiceSpec
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/_ping":
+			w.Header().Set("API-Version", "1.41")
+			w.WriteHeader(http.StatusOK)
 		case strings.HasSuffix(r.URL.Path, "/info"):
 			assert.NoError(
 				t,
 				json.MarshalWrite(w, map[string]any{"Swarm": map[string]any{"LocalNodeState": "active", "ControlAvailable": true, "Cluster": map[string]string{"ID": "cluster"}}}),
 			)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/services"):
-			assert.NoError(t, json.MarshalWrite(w, []swarm.Service{{ID: "service", Spec: spec}}))
+			assert.NoError(t, json.MarshalWrite(w, []mobySwarm.Service{{ID: "service", Spec: spec}}))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/services/service/update"):
 			if r.URL.Query().Get("registryAuthFrom") != "spec" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -76,7 +77,7 @@ func TestInfisicalEnvironmentPreservesUnrelatedServiceConfiguration(t *testing.T
 		}
 	}))
 	t.Cleanup(server.Close)
-	dockerClient, err := client.New(client.WithHost(server.URL), client.WithAPIVersion("1.41"), client.WithHTTPClient(server.Client()))
+	dockerClient, err := mobyClient.New(mobyClient.WithHost(server.URL), mobyClient.WithAPIVersion("1.41"), mobyClient.WithHTTPClient(server.Client()))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dockerClient.Close()) })
 	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -92,7 +93,7 @@ func TestInfisicalEnvironmentPreservesUnrelatedServiceConfiguration(t *testing.T
 	}}
 	service := NewSwarmService(SwarmServiceParams{
 		Secrets:         runtime,
-		DockerService:   docker.NewDockerClientService(t.Context(), db, settingsService, bus.Config{}).WithClient(dockerClient),
+		DockerService:   dockerInternal.NewDockerClientService(t.Context(), db, settingsService, dockerInternal.ClientServiceOptions{}).WithClient(dockerClient),
 		SettingsService: settingsService,
 	})
 	require.NoError(t, service.ApplySecretBindings(t.Context(), types.SecretOwner{Kind: "stack", ID: "example"}))

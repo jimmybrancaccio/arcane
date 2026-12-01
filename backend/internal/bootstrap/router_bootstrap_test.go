@@ -38,13 +38,13 @@ func TestNewRouter_DecodesPathParams(t *testing.T) {
 		AppUrl:       "http://localhost:3552",
 		Environment:  config.AppEnvironmentTest,
 	}
-	router := newRouter(RouterParams{
+	router := newAgentRouter(AgentRouterParams{
 		Context: t.Context(),
 		Config:  cfg,
 		HandlerDeps: api.HandlerDeps{
 			Secrets:   secretsource.New(secretsource.Params{}),
 			Project:   project.New(project.ModuleParams{Service: &project.ProjectService{}}),
-			Container: container.New(&container.ContainerService{}, nil, nil, nil),
+			Container: container.New(&container.ContainerService{}, nil, nil),
 			Swarm:     swarm.New(&swarm.SwarmService{}, nil, nil, nil),
 			System:    system.New(&system.SystemService{}, nil, nil),
 			Health:    health.New(&health.Service{}),
@@ -137,7 +137,6 @@ func TestSecureCookieContextMiddleware_TrustGating(t *testing.T) {
 
 func TestNewRouter_StrictTransportSecurity(t *testing.T) {
 	cfg := &config.Config{
-		AgentEnabled:   true,
 		AppUrl:         "http://localhost:3552",
 		Environment:    config.AppEnvironmentTest,
 		TrustedProxies: "10.0.0.0/8",
@@ -149,7 +148,7 @@ func TestNewRouter_StrictTransportSecurity(t *testing.T) {
 		HandlerDeps: api.HandlerDeps{
 			Secrets:   secretsource.New(secretsource.Params{}),
 			Project:   project.New(project.ModuleParams{Service: &project.ProjectService{}}),
-			Container: container.New(&container.ContainerService{}, nil, nil, nil),
+			Container: container.New(&container.ContainerService{}, nil, nil),
 			Swarm:     swarm.New(&swarm.SwarmService{}, nil, nil, nil),
 			System:    system.New(&system.SystemService{}, nil, nil),
 			Health:    health.New(&health.Service{}),
@@ -157,6 +156,7 @@ func TestNewRouter_StrictTransportSecurity(t *testing.T) {
 		},
 		AuthMiddleware: auth.NewAuthMiddleware(nil, cfg),
 		TunnelRegistry: agent.NewTunnelRegistry(),
+		TunnelServer:   agent.NewTunnelServer(agent.TunnelServerOptions{Registry: agent.NewTunnelRegistry(), MTLS: agent.NewMTLS(agent.MTLSConfig{})}),
 	})
 
 	tests := []struct {
@@ -213,13 +213,13 @@ func TestProxiedEnvironmentRoutesAreAgentRoutable(t *testing.T) {
 	}
 
 	cfg := &config.Config{AgentEnabled: true, AppUrl: "http://localhost:3552", Environment: config.AppEnvironmentTest}
-	router := newRouter(RouterParams{
+	router := newAgentRouter(AgentRouterParams{
 		Context: t.Context(),
 		Config:  cfg,
 		HandlerDeps: api.HandlerDeps{
 			Secrets:   secretsource.New(secretsource.Params{}),
 			Project:   project.New(project.ModuleParams{Service: &project.ProjectService{}}),
-			Container: container.New(&container.ContainerService{}, nil, nil, nil),
+			Container: container.New(&container.ContainerService{}, nil, nil),
 			Swarm:     swarm.New(&swarm.SwarmService{}, nil, nil, nil),
 			System:    system.New(&system.SystemService{}, nil, nil),
 			Health:    health.New(&health.Service{}),
@@ -263,7 +263,7 @@ func TestEveryAPIRouteIsInPermissionExport(t *testing.T) {
 		HandlerDeps: api.HandlerDeps{
 			Secrets:   secretsource.New(secretsource.Params{}),
 			Project:   project.New(project.ModuleParams{Service: &project.ProjectService{}}),
-			Container: container.New(&container.ContainerService{}, nil, nil, nil),
+			Container: container.New(&container.ContainerService{}, nil, nil),
 			Swarm:     swarm.New(&swarm.SwarmService{}, nil, nil, nil),
 			System:    system.New(&system.SystemService{}, nil, nil),
 			Health:    health.New(&health.Service{}),

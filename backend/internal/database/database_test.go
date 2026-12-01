@@ -1,10 +1,12 @@
 package database
 
 import (
+	"crypto/rand"
 	stdsql "database/sql"
 	"encoding/json/v2"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -356,7 +358,9 @@ func TestMigration102_CleansUpRBACPermissions(t *testing.T) {
 	require.NoError(t, err)
 	catalogRoles := make(map[string]string, len(authz.AllPermissions()))
 	for i, permission := range authz.AllPermissions() {
-		if permission == authz.PermGitOpsBidirectional || permission == authz.PermProjectsJobsRun {
+		if slices.Contains([]string{
+			authz.PermGitOpsBidirectional, authz.PermProjectsJobsRun, authz.PermProjectsExport, authz.PermProjectsBackup, authz.PermProjectsRestore,
+		}, permission) {
 			continue
 		}
 		id := fmt.Sprintf("c%d", i)
@@ -441,7 +445,7 @@ func TestMigration102_CleansUpRBACPermissions(t *testing.T) {
 		return out
 	}
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 118))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 129))
 	checker := expanded("image-updates:check", "image-updates:apply")
 	assert.Equal(t, map[string][]string{
 		"r1": {"containers:list"},
@@ -465,7 +469,7 @@ func TestMigration102_CleansUpRBACPermissions(t *testing.T) {
 	renamedCatalogPermissions := []string{
 		"settings:read", "settings:update", "variables:read", "system-backups:read", "swarm:read",
 		"podman:read", "image-updates:read", "image-updates:check", "vulnerabilities:read", "activities:read",
-		"gitops:backup", "projects:deploy",
+		"gitops:backup", "projects:deploy", "projects:create",
 	}
 	for id, permissions := range rolePermissionsWhere(`id LIKE 'c%'`) {
 		permission := catalogRoles[id]
@@ -928,45 +932,101 @@ func TestMigration116_AddsLdapUserColumns(t *testing.T) {
 	assert.Zero(t, schemaObjects())
 }
 
-func TestMigration118_SecretSourcesRoundTrip(t *testing.T) {
+func TestMigration129_SecretSourcesRoundTrip(t *testing.T) {
 	ctx := t.Context()
-	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-secret-sources.db")
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 118))
-	var count int
-	require.NoError(
-		t,
-		rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret_sources', 'secret_bindings')").Scan(&count),
-	)
-	assert.Equal(t, 2, count)
-	_, err := rawDB.ExecContext(
-		ctx,
-		`INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default) VALUES ('first', CURRENT_TIMESTAMP, 'First', '{}', 'ciphertext', true)`,
-	)
-	require.NoError(t, err)
-	_, err = rawDB.ExecContext(
-		ctx,
-		`INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default) VALUES ('second', CURRENT_TIMESTAMP, 'Second', '{}', 'ciphertext', true)`,
-	)
-	require.Error(t, err)
+	fresh, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-secret-sources.db")
+	require.NoError(t, migrateDatabase(ctx, fresh, dbProviderSQLite, MigrationOptions{}, 129))
 
-	// Simulate a database where the fork's secret schema occupied version 117.
-	_, err = rawDB.ExecContext(ctx, `DELETE FROM goose_db_version WHERE version_id = 118`)
-	require.NoError(t, err)
-	_, err = rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions) VALUES ('legacy', 'Legacy deployer', '["projects:deploy"]')`)
-	require.NoError(t, err)
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 118))
-	var credential, permissions string
-	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT credential FROM secret_sources WHERE id = 'first'`).Scan(&credential))
-	assert.Equal(t, "ciphertext", credential)
-	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'legacy'`).Scan(&permissions))
-	assert.JSONEq(t, `["projects:deploy","projects:jobs:run"]`, permissions)
+	for _, forkVersion := range []int{117, 118} {
+		rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-legacy-secrets.db")
+		require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 117))
+		for _, name := range []string{"secret_sources", "secret_bindings"} {
+			var statement string
+			require.NoError(t, fresh.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&statement))
+			_, err := rawDB.ExecContext(ctx, statement)
+			require.NoError(t, err)
+		}
+		if forkVersion == 118 {
+			_, err := rawDB.ExecContext(ctx, "INSERT INTO goose_db_version (version_id, is_applied) VALUES (118, true)")
+			require.NoError(t, err)
+		}
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 117))
-	require.NoError(
-		t,
-		rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret_sources', 'secret_bindings')").Scan(&count),
-	)
-	assert.Zero(t, count)
+		_, err := rawDB.ExecContext(ctx, `
+INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default)
+VALUES ('first', CURRENT_TIMESTAMP, 'First', '{}', 'ciphertext', true);
+INSERT INTO secret_bindings(id, created_at, environment_id, owner_kind, owner_id, source_id, target, mappings, salt)
+VALUES ('binding', CURRENT_TIMESTAMP, '0', 'project', 'example', 'first', '{}', '[]', 'existing-salt');
+INSERT INTO roles (id, name, permissions) VALUES ('legacy', 'Legacy deployer', '["projects:deploy"]');
+INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak1', 'Key 1', 'hash-1', 'ak1');`)
+		require.NoError(t, err)
+		require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 129))
+
+		var credential, salt, permissions string
+		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT credential FROM secret_sources WHERE id = 'first'").Scan(&credential))
+		assert.Equal(t, "ciphertext", credential)
+		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT salt FROM secret_bindings WHERE id = 'binding' AND source_id = 'first'").Scan(&salt))
+		assert.Equal(t, "existing-salt", salt)
+		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT permissions FROM roles WHERE id = 'legacy'").Scan(&permissions))
+		assert.JSONEq(t, `["projects:deploy","projects:jobs:run"]`, permissions)
+
+		_, err = rawDB.ExecContext(ctx, "INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default) VALUES ('second', CURRENT_TIMESTAMP, 'Second', '{}', 'ciphertext', true)")
+		require.Error(t, err)
+		require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 128))
+		var count int
+		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret_sources', 'secret_bindings')").Scan(&count))
+		assert.Zero(t, count)
+		_, err = rawDB.ExecContext(ctx, "INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak2', 'Key 2', 'hash-1', 'ak2')")
+		require.Error(t, err)
+	}
+
+	t.Run("PostgresTimestampUpgrade", func(t *testing.T) {
+		dsn := os.Getenv("ARCANE_TEST_POSTGRES_DSN")
+		if dsn == "" {
+			t.Skip("ARCANE_TEST_POSTGRES_DSN is unset")
+		}
+		pgCtx := t.Context()
+		connection, err := url.Parse(dsn)
+		require.NoError(t, err)
+		admin, err := stdsql.Open("pgx", dsn)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, admin.Close()) })
+
+		schema := "arcane_test_" + strings.ToLower(rand.Text())
+		_, err = admin.ExecContext(pgCtx, "CREATE SCHEMA "+schema)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, dropErr := admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+			assert.NoError(t, dropErr)
+		})
+		query := connection.Query()
+		query.Set("search_path", schema)
+		query.Set("timezone", "Pacific/Honolulu")
+		connection.RawQuery = query.Encode()
+		rawDB, err := stdsql.Open("pgx", connection.String())
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, rawDB.Close()) })
+
+		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{}, 117))
+		_, err = rawDB.ExecContext(pgCtx, `
+INSERT INTO projects (id, name, path, status, archived_at)
+VALUES ('legacy', 'legacy', '/projects/legacy', 'stopped', TIMESTAMP '2025-04-03 12:34:56');
+INSERT INTO goose_db_version (version_id, is_applied) VALUES (118, true);`)
+		require.NoError(t, err)
+		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{}, 129))
+
+		var timestamp, columnType string
+		checkTimestamp := func() {
+			require.NoError(t, rawDB.QueryRowContext(pgCtx, `
+SELECT pg_typeof(archived_at)::text, to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+FROM projects WHERE id = 'legacy'`).Scan(&columnType, &timestamp))
+			assert.Equal(t, "timestamp with time zone", columnType)
+			assert.Equal(t, "2025-04-03 12:34:56", timestamp)
+		}
+		checkTimestamp()
+		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{AllowDowngrade: true}, 128))
+		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{}, 129))
+		checkTimestamp()
+	})
 }
 
 func TestMigration117_GrantsProjectsJobsRun(t *testing.T) {
@@ -1006,6 +1066,330 @@ func TestMigration117_GrantsProjectsJobsRun(t *testing.T) {
 	assert.JSONEq(t, `["projects:list","projects:read","projects:deploy"]`, deployer)
 	assert.JSONEq(t, `["projects:list","projects:read"]`, reader)
 	assert.Empty(t, scopes)
+}
+
+func TestMigration118_HardensPostgresSchema(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-schema-hardening.db")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 117))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak1', 'Key 1', 'hash-1', 'ak1')`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 118))
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak2', 'Key 2', 'hash-1', 'ak2')`)
+	require.Error(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 117))
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak2', 'Key 2', 'hash-1', 'ak2')`)
+	require.NoError(t, err)
+}
+
+func TestMigration119_GrantsProjectsExport(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-projects-export.db")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 118))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions) VALUES
+		('x1', 'Creator', '["projects:list","projects:read","projects:create"]'),
+		('x2', 'Reader', '["projects:list","projects:read"]')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO environments (id, name, api_url, status, enabled) VALUES ('xe1', 'Remote', 'edge://remote', 'online', TRUE)`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('xk1', 'Create key', 'hash-xk1', 'xk1')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_key_permissions (id, api_key_id, permission, environment_id) VALUES
+		('xp1', 'xk1', 'projects:create', NULL),
+		('xp2', 'xk1', 'projects:create', 'xe1')`)
+	require.NoError(t, err)
+	granted := func() (string, string, string) {
+		var creator, reader, scopes string
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'x1'`).Scan(&creator))
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'x2'`).Scan(&reader))
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COALESCE(group_concat(scope, ','), '') FROM (
+			SELECT COALESCE(environment_id, 'global') AS scope FROM api_key_permissions
+			WHERE api_key_id = 'xk1' AND permission = 'projects:export' ORDER BY scope)`).Scan(&scopes))
+		return creator, reader, scopes
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 119))
+	creator, reader, scopes := granted()
+	assert.JSONEq(t, `["projects:list","projects:read","projects:create","projects:export"]`, creator)
+	assert.JSONEq(t, `["projects:list","projects:read"]`, reader)
+	assert.Equal(t, "global,xe1", scopes)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 118))
+	creator, reader, scopes = granted()
+	assert.JSONEq(t, `["projects:list","projects:read","projects:create"]`, creator)
+	assert.JSONEq(t, `["projects:list","projects:read"]`, reader)
+	assert.Empty(t, scopes)
+}
+
+func TestMigration120_CreatesProjectBackupsAndGrantsProjectsBackup(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-project-backups.db")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 119))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions) VALUES
+		('b1', 'Backups', '["projects:list","projects:read","volumes:list","volumes:read","volumes:backup"]'),
+		('b2', 'Volumes only', '["volumes:list","volumes:read","volumes:backup"]')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES
+		('bk1', 'Backup key', 'hash-bk1', 'bk1'),
+		('bk2', 'Mixed key', 'hash-bk2', 'bk2'),
+		('bk3', 'Other env key', 'hash-bk3', 'bk3')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_key_permissions (id, api_key_id, permission, environment_id) VALUES
+		('bp1', 'bk1', 'volumes:backup', NULL),
+		('bp2', 'bk1', 'projects:read', NULL),
+		('bp3', 'bk2', 'volumes:backup', '0'),
+		('bp4', 'bk2', 'projects:read', NULL),
+		('bp5', 'bk3', 'volumes:backup', '0'),
+		('bp6', 'bk3', 'projects:read', 'other')`)
+	require.NoError(t, err)
+	state := func() (int, string, string, int) {
+		var objects, keyGrants int
+		var backups, volumesOnly string
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'project_backups') +
+			(SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_project_backups_project_id')`).Scan(&objects))
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'b1'`).Scan(&backups))
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'b2'`).Scan(&volumesOnly))
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_key_permissions WHERE api_key_id = 'bk1' AND permission = 'projects:backup'`).Scan(&keyGrants))
+		return objects, backups, volumesOnly, keyGrants
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 120))
+	objects, backups, volumesOnly, keyGrants := state()
+	assert.Equal(t, 2, objects)
+	assert.JSONEq(t, `["projects:list","projects:read","volumes:list","volumes:read","volumes:backup","projects:backup","projects:restore"]`, backups)
+	assert.JSONEq(t, `["volumes:list","volumes:read","volumes:backup"]`, volumesOnly)
+	assert.Equal(t, 1, keyGrants)
+	var mixedScope string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT environment_id FROM api_key_permissions WHERE api_key_id = 'bk2' AND permission = 'projects:backup'`).Scan(&mixedScope))
+	assert.Equal(t, "0", mixedScope)
+	var otherGrants int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_key_permissions WHERE api_key_id = 'bk3' AND permission = 'projects:backup'`).Scan(&otherGrants))
+	assert.Zero(t, otherGrants)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO project_backups (id, project_id, project_name, created_at) VALUES ('pb1', 'p1', 'web', CURRENT_TIMESTAMP)`)
+	require.NoError(t, err)
+	var status, volumes string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT status, volumes FROM project_backups WHERE id = 'pb1'`).Scan(&status, &volumes))
+	assert.Equal(t, "running", status)
+	assert.Equal(t, "[]", volumes)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 119))
+	objects, backups, volumesOnly, keyGrants = state()
+	assert.Zero(t, objects)
+	assert.JSONEq(t, `["projects:list","projects:read","volumes:list","volumes:read","volumes:backup"]`, backups)
+	assert.JSONEq(t, `["volumes:list","volumes:read","volumes:backup"]`, volumesOnly)
+	assert.Zero(t, keyGrants)
+}
+
+func TestMigration120_GrantsProjectsRestore(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-project-restore.db")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 119))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions) VALUES
+		('r1', 'Backups', '["projects:list","projects:read","volumes:list","volumes:read","volumes:backup"]'),
+		('r2', 'Volumes only', '["volumes:list","volumes:read","volumes:backup"]')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES
+		('k1', 'Global key', 'hash-k1', 'k1'),
+		('k2', 'Mixed key', 'hash-k2', 'k2'),
+		('k3', 'Other env key', 'hash-k3', 'k3')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO api_key_permissions (id, api_key_id, permission, environment_id) VALUES
+		('p1', 'k1', 'volumes:backup', NULL),
+		('p2', 'k1', 'projects:read', NULL),
+		('p3', 'k2', 'volumes:backup', '0'),
+		('p4', 'k2', 'projects:read', NULL),
+		('p5', 'k3', 'volumes:backup', '0'),
+		('p6', 'k3', 'projects:read', 'other')`)
+	require.NoError(t, err)
+	role := func(id string) string {
+		var permissions string
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = ?`, id).Scan(&permissions))
+		return permissions
+	}
+	keyGrants := func() map[string]string {
+		rows, queryErr := rawDB.QueryContext(ctx, `SELECT api_key_id, COALESCE(environment_id, '*') FROM api_key_permissions WHERE permission = 'projects:restore'`)
+		require.NoError(t, queryErr)
+		defer func() { require.NoError(t, rows.Close()) }()
+		grants := map[string]string{}
+		for rows.Next() {
+			var keyID, environmentID string
+			require.NoError(t, rows.Scan(&keyID, &environmentID))
+			grants[keyID] = environmentID
+		}
+		require.NoError(t, rows.Err())
+		return grants
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 120))
+	assert.JSONEq(t, `["projects:list","projects:read","volumes:list","volumes:read","volumes:backup","projects:backup","projects:restore"]`, role("r1"))
+	assert.JSONEq(t, `["volumes:list","volumes:read","volumes:backup"]`, role("r2"))
+	assert.Equal(t, map[string]string{"k1": "*", "k2": "0"}, keyGrants())
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 119))
+	assert.JSONEq(t, `["projects:list","projects:read","volumes:list","volumes:read","volumes:backup"]`, role("r1"))
+	assert.JSONEq(t, `["volumes:list","volumes:read","volumes:backup"]`, role("r2"))
+	assert.Empty(t, keyGrants())
+}
+
+func TestMigration122_MovesVolumePoliciesIntoBackupPolicies(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-backup-policies.db")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 120))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO project_backups (id, project_id, project_name, created_at) VALUES ('pb1', 'p1', 'web', CURRENT_TIMESTAMP)`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO volume_backup_policies
+		(id, volume_name, enabled, schedule, retention_count, stop_containers, local_enabled, s3_enabled, s3_destination_id)
+		VALUES ('vp1', 'data', 1, '0 3 * * *', 4, 1, 0, 1, 's3-1'), ('vp2', 'cache', 0, '0 2 * * *', 7, 0, 1, 0, NULL)`)
+	require.NoError(t, err)
+	tables := func() map[string]bool {
+		rows, queryErr := rawDB.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('backup_policies', 'volume_backup_policies')`)
+		require.NoError(t, queryErr)
+		defer func() { require.NoError(t, rows.Close()) }()
+		found := map[string]bool{}
+		for rows.Next() {
+			var name string
+			require.NoError(t, rows.Scan(&name))
+			found[name] = true
+		}
+		require.NoError(t, rows.Err())
+		return found
+	}
+	projectColumns := func() int {
+		var count int
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('project_backups') WHERE name IN ('policy_id', 'orphaned_at')`).Scan(&count))
+		return count
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 122))
+	assert.Equal(t, map[string]bool{"backup_policies": true}, tables())
+	assert.Equal(t, 2, projectColumns())
+	var policyID string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT policy_id FROM project_backups WHERE id = 'pb1'`).Scan(&policyID))
+	assert.Empty(t, policyID, "existing backups are manual")
+	var kind, subject, schedule, destination, options string
+	var enabled, stopContainers, localEnabled, s3Enabled bool
+	var retention int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT subject_kind, subject_id, enabled, schedule, retention_count, stop_containers,
+		local_enabled, s3_enabled, s3_destination_id, options FROM backup_policies WHERE id = 'vp1'`).
+		Scan(&kind, &subject, &enabled, &schedule, &retention, &stopContainers, &localEnabled, &s3Enabled, &destination, &options))
+	assert.Equal(t, []any{"volume", "data", true, "0 3 * * *", 4, true, false, true, "s3-1", "{}"},
+		[]any{kind, subject, enabled, schedule, retention, stopContainers, localEnabled, s3Enabled, destination, options})
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT s3_destination_id FROM backup_policies WHERE id = 'vp2'`).Scan(&destination))
+	assert.Empty(t, destination)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO backup_policies (id, subject_kind, subject_id, schedule) VALUES ('pp1', 'project', 'p1', '0 2 * * *')`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 120))
+	assert.Equal(t, map[string]bool{"volume_backup_policies": true}, tables())
+	assert.Zero(t, projectColumns())
+	var volumes []string
+	rows, err := rawDB.QueryContext(ctx, `SELECT id || ':' || volume_name || ':' || retention_count FROM volume_backup_policies ORDER BY id`)
+	require.NoError(t, err)
+	for rows.Next() {
+		var row string
+		require.NoError(t, rows.Scan(&row))
+		volumes = append(volumes, row)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	assert.Equal(t, []string{"vp1:data:4", "vp2:cache:7"}, volumes)
+	var backups int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM project_backups`).Scan(&backups))
+	assert.Equal(t, 1, backups)
+}
+
+func TestMigration123_MovesSystemAndGlobalVolumeSchedulesIntoBackupPolicies(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-all-backup-policies.db")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 122))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO system_backup_policies
+		(id, enabled, schedule, retention_count, local_enabled, s3_enabled, s3_destination_id)
+		VALUES ('sp1', 1, '0 3 * * *', 5, 0, 1, 's3-1'), ('sp2', 0, '0 4 * * *', 7, 1, 0, NULL)`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO settings (key, value, isInternal) VALUES ('systemVolumeBackupConfig',
+		'{"policies":[{"id":"g1","enabled":true,"schedule":"0 2 * * *","retentionCount":3,"stopContainers":true,"localEnabled":true,
+		"s3Enabled":false,"selectionMode":"allowlist","volumeNames":["data","logs"],"ignoreAnonymous":true},
+		{"id":"g2","enabled":false,"schedule":"0 1 * * *","retentionCount":7,"stopContainers":false,"localEnabled":false,
+		"s3Enabled":true,"s3DestinationId":"s3-2","selectionMode":"all","volumeNames":null,"ignoreAnonymous":false}]}', true)`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO backup_policies (id, subject_kind, subject_id, schedule) VALUES ('vp1', 'volume', 'data', '0 2 * * *')`)
+	require.NoError(t, err)
+	type row struct {
+		Kind, Subject, Schedule, Destination, Options string
+		Retention                                     int
+		Enabled, Stop, Local, S3                      bool
+	}
+	policy := func(id string) row {
+		var r row
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT subject_kind, subject_id, schedule, s3_destination_id, enabled, stop_containers,
+			local_enabled, s3_enabled, retention_count, options FROM backup_policies WHERE id = ?`, id).
+			Scan(&r.Kind, &r.Subject, &r.Schedule, &r.Destination, &r.Enabled, &r.Stop, &r.Local, &r.S3, &r.Retention, &r.Options))
+		return r
+	}
+	count := func(query string) int {
+		var n int
+		require.NoError(t, rawDB.QueryRowContext(ctx, query).Scan(&n))
+		return n
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 123))
+	assert.Zero(t, count(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'system_backup_policies'`))
+	assert.Zero(t, count(`SELECT COUNT(*) FROM settings WHERE key = 'systemVolumeBackupConfig'`))
+	sp1 := policy("sp1")
+	assert.Equal(t, row{
+		Kind:        "system",
+		Schedule:    "0 3 * * *",
+		Destination: "s3-1",
+		Enabled:     true,
+		S3:          true,
+		Retention:   5,
+		Options:     "{}",
+	}, sp1)
+	assert.Empty(t, policy("sp2").Destination)
+	g1 := policy("g1")
+	assert.JSONEq(t, `{"selectionMode":"allowlist","volumeNames":["data","logs"],"ignoreAnonymous":true}`, g1.Options)
+	assert.Equal(t, row{
+		Kind:      "volume",
+		Schedule:  "0 2 * * *",
+		Enabled:   true,
+		Stop:      true,
+		Local:     true,
+		Retention: 3,
+		Options:   g1.Options,
+	}, g1)
+	g2 := policy("g2")
+	assert.JSONEq(t, `{"selectionMode":"all","volumeNames":null,"ignoreAnonymous":false}`, g2.Options)
+	assert.Equal(t, "s3-2", g2.Destination)
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM backup_policies WHERE id = 'vp1' AND subject_id = 'data'`))
+	var order string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT group_concat(id, ',') FROM (SELECT id FROM backup_policies
+		WHERE subject_kind = 'volume' AND subject_id = '' ORDER BY created_at)`).Scan(&order))
+	assert.Equal(t, "g1,g2", order, "global volume policies keep their saved order")
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 122))
+	var systemRows []string
+	rows, err := rawDB.QueryContext(ctx, `SELECT id || ':' || enabled || ':' || retention_count || ':' || COALESCE(s3_destination_id, '-')
+		FROM system_backup_policies ORDER BY id`)
+	require.NoError(t, err)
+	for rows.Next() {
+		var value string
+		require.NoError(t, rows.Scan(&value))
+		systemRows = append(systemRows, value)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	assert.Equal(t, []string{"sp1:1:5:s3-1", "sp2:0:7:-"}, systemRows)
+	var config string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'systemVolumeBackupConfig' AND isInternal`).Scan(&config))
+	assert.JSONEq(t, `{"policies":[
+		{"id":"g1","enabled":true,"schedule":"0 2 * * *","retentionCount":3,"stopContainers":true,"localEnabled":true,"s3Enabled":false,
+		"s3DestinationId":"","selectionMode":"allowlist","volumeNames":["data","logs"],"ignoreAnonymous":true},
+		{"id":"g2","enabled":false,"schedule":"0 1 * * *","retentionCount":7,"stopContainers":false,"localEnabled":false,"s3Enabled":true,
+		"s3DestinationId":"s3-2","selectionMode":"all","volumeNames":null,"ignoreAnonymous":false}]}`, config)
+	assert.Equal(t, 1, count(`SELECT COUNT(*) FROM backup_policies`), "only the per-volume policy stays")
 }
 
 func TestMigrateDatabase_BlocksFutureGooseVersionWithoutFlag(t *testing.T) {
@@ -1410,4 +1794,151 @@ func TestConfigureSQLiteConnectionPool_AgentMode(t *testing.T) {
 	sqlDBNormal, err := dbNormal.DB.DB()
 	require.NoError(t, err)
 	assert.Equal(t, sqliteWriteConns, sqlDBNormal.Stats().MaxOpenConnections)
+}
+
+func TestMigration00124_UserGroupsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-groups-migration.db")
+	rawDB.SetMaxOpenConns(1)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 123))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 124))
+	_, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys=ON;`)
+	require.NoError(t, err)
+
+	for _, table := range []string{"groups", "group_members", "group_role_assignments"} {
+		var name string
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name))
+		assert.Equal(t, table, name)
+	}
+
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO groups (id, name, description) VALUES ('grp-1', 'Platform', 'Platform team')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO users (id, username, password_hash) VALUES ('usr-1', 'alice', 'hash')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions, built_in) VALUES ('role-1', 'Custom', '[]', 0)`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO group_members (id, group_id, user_id, source) VALUES ('gm-1', 'grp-1', 'usr-1', 'manual')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO group_role_assignments (id, group_id, role_id, source) VALUES ('gra-1', 'grp-1', 'role-1', 'manual')`)
+	require.NoError(t, err)
+
+	// Deleting a group cascades to its members and role assignments.
+	_, err = rawDB.ExecContext(ctx, `DELETE FROM groups WHERE id = 'grp-1'`)
+	require.NoError(t, err)
+	for _, table := range []string{"group_members", "group_role_assignments"} {
+		var count int
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count))
+		assert.Zero(t, count, table)
+	}
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 123))
+	for _, table := range []string{"groups", "group_members", "group_role_assignments"} {
+		var count int
+		require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&count))
+		assert.Zero(t, count, table)
+	}
+}
+
+func TestMigration00125_ResourceRoleAssignmentsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-resource-rbac-migration.db")
+	rawDB.SetMaxOpenConns(1)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 124))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 125))
+	_, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys=ON;`)
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO users (id, username, password_hash) VALUES ('usr-1', 'alice', 'hash')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO groups (id, name) VALUES ('grp-1', 'Team A')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions, built_in) VALUES ('role-1', 'Viewer', '[]', 0)`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO environments (id, name, api_url, status, enabled) VALUES ('env-1', 'Local', 'http://localhost', 'online', 1)`)
+	require.NoError(t, err)
+
+	// Two distinct resource-scoped assignments for the same user/role/env must be allowed.
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO user_role_assignments
+		(id, user_id, role_id, environment_id, resource_type, resource_id, source)
+		VALUES ('ura-1', 'usr-1', 'role-1', 'env-1', 'project', 'proj-a', 'manual')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO user_role_assignments
+		(id, user_id, role_id, environment_id, resource_type, resource_id, source)
+		VALUES ('ura-2', 'usr-1', 'role-1', 'env-1', 'project', 'proj-b', 'manual')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO group_role_assignments
+		(id, group_id, role_id, environment_id, resource_type, resource_id, source)
+		VALUES ('gra-1', 'grp-1', 'role-1', 'env-1', 'project', 'proj-a', 'manual')`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 124))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_role_assignments`).Scan(&count))
+	assert.Zero(t, count)
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM group_role_assignments`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00126_GroupIdpMappingsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-group-idp-migration.db")
+	rawDB.SetMaxOpenConns(1)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 125))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 126))
+	_, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys=ON;`)
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO groups (id, name) VALUES ('grp-1', 'Platform')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO group_idp_mappings (id, claim_value, group_id, source) VALUES ('gim-1', 'platform-eng', 'grp-1', 'manual')`)
+	require.NoError(t, err)
+
+	_, err = rawDB.ExecContext(ctx, `DELETE FROM groups WHERE id = 'grp-1'`)
+	require.NoError(t, err)
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM group_idp_mappings`).Scan(&count))
+	assert.Zero(t, count)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 125))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'group_idp_mappings'`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00127_ImagePatchesPatchedRefIndexUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-image-patches-index-migration.db")
+	rawDB.SetMaxOpenConns(1)
+	const countIndex = `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_image_patches_env_patched_ref'`
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 127))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, countIndex).Scan(&count))
+	assert.Equal(t, 1, count)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 126))
+	require.NoError(t, rawDB.QueryRowContext(ctx, countIndex).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00128_SeedOperationTimeoutsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-operation-timeouts-migration.db")
+	rawDB.SetMaxOpenConns(1)
+	const seeded = `SELECT COUNT(*) FROM settings WHERE key LIKE '%OperationTimeout' AND key <> 'gitOperationTimeout' AND value = '120'`
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 127))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES ('dockerApiTimeout', '120')`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 128))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, seeded).Scan(&count))
+	assert.Equal(t, 6, count)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 127))
+	require.NoError(t, rawDB.QueryRowContext(ctx, seeded).Scan(&count))
+	assert.Zero(t, count)
 }

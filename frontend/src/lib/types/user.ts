@@ -1,5 +1,6 @@
 import type { Locale } from '#lib/paraglide/runtime.js';
 
+import type { ResourceScopeType } from './role';
 import type { DashboardWidgetType } from './ui/user';
 
 export type TimeFormat = 'auto' | '12h' | '24h';
@@ -99,6 +100,9 @@ export type UserPreferences = {
 	keyboardShortcutsEnabled?: boolean;
 	mobileNavigationShowLabels?: boolean;
 	defaultLandingPage?: string;
+	defaultShell?: string;
+	terminalShells?: Record<string, string>;
+	terminalUsers?: Record<string, string>;
 	defaultProjectEditorLayout?: ProjectEditorLayout;
 	editorTabWidth?: EditorTabWidth;
 	toastPosition?: ToastPosition;
@@ -115,6 +119,20 @@ export type RoleAssignmentSource = 'manual' | 'oidc' | 'ldap';
 export type RoleAssignmentSummary = {
 	roleId: string;
 	environmentId?: string;
+	resourceType?: ResourceScopeType;
+	resourceId?: string;
+	source: RoleAssignmentSource;
+};
+
+export type ResourcePermissionGrant = {
+	type: ResourceScopeType;
+	id: string;
+	permissions: string[];
+};
+
+export type UserGroupSummary = {
+	id: string;
+	name: string;
 	source: RoleAssignmentSource;
 };
 
@@ -127,7 +145,9 @@ export type User = {
 	avatarUrl?: string;
 	backdropUrl?: string;
 	roleAssignments: RoleAssignmentSummary[];
+	groups?: UserGroupSummary[];
 	permissionsByEnv: Record<string, string[]>;
+	resourcePermissionsByEnv?: Record<string, ResourcePermissionGrant[]>;
 	isGlobalAdmin: boolean;
 	canDelete: boolean;
 	createdAt?: string;

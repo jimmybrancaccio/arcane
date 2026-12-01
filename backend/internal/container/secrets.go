@@ -7,10 +7,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/network"
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyNetwork "github.com/moby/moby/api/types/network"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 
 	"getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/types/v3"
@@ -55,11 +55,11 @@ func maskSecretEnvironment(env []string, labels map[string]string) []string {
 
 func (s *ContainerService) recreateContainer(
 	ctx context.Context,
-	containerInfo container.InspectResponse,
+	containerInfo mobyContainer.InspectResponse,
 	action, newName string,
-	newConfig *container.Config,
-	newHostConfig *container.HostConfig,
-	networkingConfig *network.NetworkingConfig,
+	newConfig *mobyContainer.Config,
+	newHostConfig *mobyContainer.HostConfig,
+	networkingConfig *mobyNetwork.NetworkingConfig,
 	apiVersion string,
 	eventType event.EventType,
 	user types.Actor,
