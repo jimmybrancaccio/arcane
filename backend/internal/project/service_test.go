@@ -3619,7 +3619,11 @@ func TestProjectService_CreateProject_CommitsWorkspaceAndConfigurationTogether(t
 	var count int64
 	require.NoError(t, db.WithContext(ctx).Model(&Project{}).Count(&count).Error)
 	require.Equal(t, int64(1), count)
-	require.NoDirExists(t, filepath.Join(projectsDir, "Atomic-Workspace"))
+	entries, err := os.ReadDir(projectsDir)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.NotEqual(t, "Atomic-Workspace", entry.Name())
+	}
 }
 
 func TestProjectService_CreateProject_RollsBackInvalidWorkspaceManifest(t *testing.T) {
