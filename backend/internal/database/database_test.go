@@ -951,11 +951,12 @@ func TestMigration131_SecretSourcesRoundTrip(t *testing.T) {
 	)
 	require.Error(t, err)
 
-	// Simulate a fork database that recorded version 118 without the upstream index change.
+	// Simulate an upgraded fork that skipped the upstream changes at 118 and 129.
 	_, err = rawDB.ExecContext(ctx, `
 		DELETE FROM goose_db_version WHERE version_id = 131;
 		DROP INDEX idx_api_keys_key_hash;
 		CREATE INDEX idx_api_keys_key_hash ON api_keys (key_hash);
+		ALTER TABLE gitops_syncs DROP COLUMN redeploy_policy;
 	`)
 	require.NoError(t, err)
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions) VALUES ('legacy', 'Legacy deployer', '["projects:deploy"]')`)
@@ -964,6 +965,9 @@ func TestMigration131_SecretSourcesRoundTrip(t *testing.T) {
 	var uniqueIndex int
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT "unique" FROM pragma_index_list('api_keys') WHERE name = 'idx_api_keys_key_hash'`).Scan(&uniqueIndex))
 	assert.Equal(t, 1, uniqueIndex)
+	var redeployPolicyColumns int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy'`).Scan(&redeployPolicyColumns))
+	assert.Equal(t, 1, redeployPolicyColumns)
 	var credential, permissions string
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT credential FROM secret_sources WHERE id = 'first'`).Scan(&credential))
 	assert.Equal(t, "ciphertext", credential)

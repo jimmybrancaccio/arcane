@@ -1,6 +1,11 @@
 package migrations
 
-import "github.com/pressly/goose/v3"
+import (
+	"context"
+	"database/sql"
+
+	"github.com/pressly/goose/v3"
+)
 
 const (
 	// Fork databases recorded version 118 before the upstream schema hardening.
@@ -572,13 +577,35 @@ DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
 	v131Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
 )
 
+const (
+	v131SQLiteHasRedeployPolicy   = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy')`
+	v131PostgresHasRedeployPolicy = `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+ WHERE table_schema = current_schema() AND table_name = 'gitops_syncs' AND column_name = 'redeploy_policy')`
+)
+
 func init() {
+	goose.AddMigrationContext(upSecretSources, run(v131SQLitePermissionsDown+v131Down, v131PostgresPermissionsDown+v131Down))
+}
+
+func upSecretSources(ctx context.Context, tx *sql.Tx) error {
+	// The patched v3.2.1 used version 129 for secrets before upstream added the redeploy policy.
+	query := v131SQLiteHasRedeployPolicy
+	if Dialect == goose.DialectPostgres {
+		query = v131PostgresHasRedeployPolicy
+	}
+	var hasRedeployPolicy bool
+	if err := tx.QueryRowContext(ctx, query).Scan(&hasRedeployPolicy); err != nil {
+		return err
+	}
+	if !hasRedeployPolicy {
+		if err := run(v129SQLiteUp, v129PostgresUp)(ctx, tx); err != nil {
+			return err
+		}
+	}
+
 	// Fork databases that used version 117 for secrets still need the upstream job grants.
-	goose.AddMigrationContext(
-		run(
-			v118SQLiteUp+v131SQLiteDetect+v131Up+v131SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
-			v131PostgresRepair+v131PostgresDetect+v131Up+v131PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
-		),
-		run(v131SQLitePermissionsDown+v131Down, v131PostgresPermissionsDown+v131Down),
-	)
+	return run(
+		v118SQLiteUp+v131SQLiteDetect+v131Up+v131SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+		v131PostgresRepair+v131PostgresDetect+v131Up+v131PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+	)(ctx, tx)
 }

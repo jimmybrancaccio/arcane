@@ -9,10 +9,8 @@ const (
 DROP INDEX IF EXISTS idx_api_keys_key_hash;
 CREATE UNIQUE INDEX idx_api_keys_key_hash ON api_keys (key_hash);
 `
-	v118PostgresUp = `
-DROP INDEX IF EXISTS idx_api_keys_key_hash;
-CREATE UNIQUE INDEX idx_api_keys_key_hash ON api_keys (key_hash);
-
+	v118PostgresUp           = v118SQLiteUp + v118PostgresTimestampsUp
+	v118PostgresTimestampsUp = `
 ALTER TABLE image_builds
     ALTER COLUMN created_at DROP DEFAULT,
     ALTER COLUMN completed_at TYPE timestamp with time zone USING completed_at AT TIME ZONE 'UTC',
