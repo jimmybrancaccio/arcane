@@ -575,9 +575,7 @@ DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
 	v131PostgresPermissionsDown = `UPDATE roles SET permissions = permissions - 'secret-sources:read' - 'secret-sources:manage' - 'secret-sources:use';
 DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
 	v131Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
-)
 
-const (
 	v131SQLiteHasRedeployPolicy   = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy')`
 	v131PostgresHasRedeployPolicy = `SELECT EXISTS (SELECT 1 FROM information_schema.columns
  WHERE table_schema = current_schema() AND table_name = 'gitops_syncs' AND column_name = 'redeploy_policy')`
