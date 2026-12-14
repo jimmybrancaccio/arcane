@@ -21,6 +21,7 @@
 	import { WorkspaceDraftState } from '#lib/components/workspace-editor/workspace-draft-state.svelte.js';
 	import WorkspaceFileTreePanel from '#lib/components/workspace-file-tree-panel.svelte';
 	import { useEnvironmentSettings } from '#lib/hooks/use-environment-settings.svelte.js';
+	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
 	import { AlertIcon, ArrowLeftIcon, CreateFileIcon, TrashIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
@@ -92,7 +93,8 @@
 	const submitLabel = $derived(isEditMode ? m.common_save() : m.common_create_button({ resource: m.swarm_stack() }));
 	const submitLoadingLabel = $derived(isEditMode ? m.common_saving() : m.common_action_creating());
 
-	const form = createForm<typeof formSchema>(formSchema, getInitialFormData());
+	const initialFormData = untrack(getInitialFormData);
+	const form = createForm<typeof formSchema>(formSchema, initialFormData);
 	let inputs = $derived(form.inputs);
 
 	let composeOpen = $state(true);
@@ -125,13 +127,15 @@
 		return btoa(encoded);
 	}
 
+	const initialStackFileContents = untrack(() =>
+		Object.fromEntries((data.sourceFiles ?? []).map((file) => [file.relativePath, decodeStackFileContent(file.content)]))
+	);
+
 	const stackWorkspace = new WorkspaceDraftState({
 		initialFiles: untrack(() =>
 			(data.sourceFiles ?? []).map((file) => ({ relativePath: file.relativePath, isDirectory: false }))
 		),
-		initialContents: untrack(() =>
-			Object.fromEntries((data.sourceFiles ?? []).map((file) => [file.relativePath, decodeStackFileContent(file.content)]))
-		),
+		initialContents: initialStackFileContents,
 		initialOpenTabs: ['compose'],
 		initialSelection: 'compose',
 		fallbackTab: 'compose',
@@ -229,6 +233,18 @@
 		stackWorkspace.closeTab('override');
 	}
 
+	function handleCreateStackFile(parentPath: string, name: string) {
+		if (!parentPath && name === '.env' && !envActive) {
+			addEnv();
+			return;
+		}
+		if (!parentPath && name === 'compose.override.yaml' && !overrideActive) {
+			addOverride();
+			return;
+		}
+		stackWorkspace.createFile(parentPath, name);
+	}
+
 	function buildStackFilePayload(): SwarmSyncFile[] {
 		return stackWorkspace.files
 			.filter((file) => !file.isDirectory)
@@ -276,7 +292,9 @@
 			onSuccess: async (_result, { name }) => {
 				toast.success(m.common_create_success({ resource: `${m.swarm_stack()} "${name}"` }));
 				await queryClient.invalidateQueries({ queryKey: queryKeys.swarm.stackSource(destinationId, name) });
-				goto(resolve('/(app)/swarm/stacks'), { refreshAll: true });
+				if (leaveGuard.allowLeave()) {
+					goto(resolve('/(app)/swarm/stacks'), { refreshAll: true });
+				}
 			}
 		});
 	}
@@ -308,9 +326,12 @@
 			onSuccess: async (_result, { name }) => {
 				toast.success(m.common_update_success({ resource: `${m.swarm_stack()} "${name}"` }));
 				await queryClient.invalidateQueries({ queryKey: queryKeys.swarm.stackSource(destinationId, name) });
-				goto(resolve(`/(app)/swarm/stacks/[name]?env=${encodeURIComponent(destinationId)}`, { name: encodeURIComponent(name) }), {
-					refreshAll: true
-				});
+				if (leaveGuard.allowLeave()) {
+					goto(
+						resolve(`/(app)/swarm/stacks/[name]?env=${encodeURIComponent(destinationId)}`, { name: encodeURIComponent(name) }),
+						{ refreshAll: true }
+					);
+				}
 			}
 		});
 	}
@@ -326,10 +347,49 @@
 		setLoading: (value) => (ui.creatingTemplate = value)
 	});
 
+	const stackFilesHaveChanges = $derived.by(() => {
+		const currentFiles = stackWorkspace.files.filter((file) => !file.isDirectory);
+		const initialPaths = Object.keys(initialStackFileContents);
+		if (currentFiles.length !== initialPaths.length) return true;
+		return currentFiles.some(
+			(file) =>
+				!Object.hasOwn(initialStackFileContents, file.relativePath) ||
+				(stackWorkspace.contents[file.relativePath] ?? '') !== initialStackFileContents[file.relativePath]
+		);
+	});
+	const hasChanges = $derived(
+		inputs.name.value !== initialFormData.name ||
+			inputs.composeContent.value !== initialFormData.composeContent ||
+			inputs.envContent.value !== initialFormData.envContent ||
+			overrideContent !== (data.overrideTemplate || '') ||
+			stackFilesHaveChanges
+	);
+	const leaveGuard = useUnsavedChangesGuard(() => hasChanges);
+
 	const canSubmit = $derived(
 		!!inputs.name.value && !!inputs.composeContent.value && !ui.saving && !ui.converting && !ui.isLoadingTemplateContent
 	);
 </script>
+
+{#snippet stackNameControl(variant: 'inline' | 'block', nameClass?: string)}
+	<EnvironmentDestinationSelect
+		bind:value={destinationId}
+		permission={isEditMode ? 'swarm-stacks:update' : 'swarm-stacks:create'}
+		environments={data.environments}
+		variant="prefix"
+		readonly={isEditMode}
+	/>
+	<EditableName
+		bind:value={inputs.name.value}
+		bind:ref={nameInputRef}
+		{variant}
+		error={inputs.name.error ?? undefined}
+		originalValue={initialName}
+		placeholder={m.compose_project_name_placeholder()}
+		canEdit={!isEditMode && !ui.saving && !ui.isLoadingTemplateContent}
+		class={nameClass}
+	/>
+{/snippet}
 
 <div class="flex h-full min-h-0 flex-col">
 	<div class="sticky top-0 mb-2 border-b">
@@ -345,23 +405,7 @@
 				/>
 				<div class="hidden h-4 w-px bg-border sm:block"></div>
 				<div class="hidden items-center sm:flex">
-					<EnvironmentDestinationSelect
-						bind:value={destinationId}
-						permission={isEditMode ? 'swarm-stacks:update' : 'swarm-stacks:create'}
-						environments={data.environments}
-						variant="prefix"
-						readonly={isEditMode}
-					/>
-					<EditableName
-						bind:value={inputs.name.value}
-						bind:ref={nameInputRef}
-						variant="inline"
-						error={inputs.name.error ?? undefined}
-						originalValue={initialName}
-						placeholder={m.compose_project_name_placeholder()}
-						canEdit={!isEditMode && !ui.saving && !ui.isLoadingTemplateContent}
-						class="hidden sm:block"
-					/>
+					{@render stackNameControl('inline', 'hidden sm:block')}
 				</div>
 			</div>
 
@@ -398,22 +442,7 @@
 		<div class="mx-auto h-full w-full max-w-full min-w-0">
 			<div class="flex h-full min-h-0 flex-col">
 				<div class="flex flex-shrink-0 items-center px-2 py-4 sm:hidden sm:px-6">
-					<EnvironmentDestinationSelect
-						bind:value={destinationId}
-						permission={isEditMode ? 'swarm-stacks:update' : 'swarm-stacks:create'}
-						environments={data.environments}
-						variant="prefix"
-						readonly={isEditMode}
-					/>
-					<EditableName
-						bind:value={inputs.name.value}
-						bind:ref={nameInputRef}
-						variant="block"
-						error={inputs.name.error ?? undefined}
-						originalValue={initialName}
-						placeholder={m.compose_project_name_placeholder()}
-						canEdit={!isEditMode && !ui.saving && !ui.isLoadingTemplateContent}
-					/>
+					{@render stackNameControl('block')}
 				</div>
 
 				<form class="flex h-full min-h-0 flex-1 flex-col gap-3 px-2 pb-4 sm:px-6" onsubmit={preventDefault(handleSubmit)}>
@@ -493,7 +522,7 @@
 									selectedFile={stackWorkspace.selectedKey}
 									disabled={ui.saving || ui.isLoadingTemplateContent}
 									onSelect={stackWorkspace.openTab}
-									onCreateFile={stackWorkspace.createFile}
+									onCreateFile={handleCreateStackFile}
 									onCreateFolder={stackWorkspace.createFolder}
 									onUpload={(parentPath, files) => stackWorkspace.uploadFile(parentPath, files, workspaceMaxFileSizeMb)}
 									validateName={(name) => validateWorkspaceFileName(name)}

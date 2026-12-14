@@ -5,6 +5,7 @@
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
+	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import AddTemplateRegistrySheet from '#lib/components/sheets/add-template-registry-sheet.svelte';
 	import { TabBar, type TabItem } from '#lib/components/tab-bar/index.js';
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
@@ -135,7 +136,16 @@
 
 	function removeRegistry(id: string) {
 		if (isLoading.removing[id]) return;
-		removeRegistryMutation.mutate(id);
+		const name = registries.find((r) => r.id === id)?.name ?? id;
+		openConfirmDialog({
+			title: m.common_remove_title({ resource: m.resource_registry() }),
+			message: m.common_remove_confirm({ resource: `${m.resource_registry()} "${name}"` }),
+			confirm: {
+				label: m.common_remove(),
+				destructive: true,
+				action: () => removeRegistryMutation.mutate(id)
+			}
+		});
 	}
 
 	async function refreshTemplates() {
@@ -207,7 +217,7 @@
 	]);
 </script>
 
-<ResourcePageLayout title={m.templates_title()} subtitle={m.templates_subtitle()} {actionButtons} {statCards}>
+<ResourcePageLayout title={m.templates_title()} {actionButtons} {statCards}>
 	{#snippet mainContent()}
 		<div class="space-y-6">
 			<Tabs.Root value={activeView}>

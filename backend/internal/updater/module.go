@@ -52,9 +52,10 @@ func RegisterUpdater(api huma.API, updaterService *UpdaterService, appCtx handle
 		Method:      http.MethodPost,
 		Path:        "/agents/{id}/updater/run",
 		Summary:     "Run updater",
-		Description: "Apply pending container updates",
+		Description: "Apply pending container updates; a comma-separated environment list requires image-updates:apply in every one",
 		Tags:        []string{"Updater"},
 		Security:    handlerutil.DefaultOperationSecurity(),
+		Metadata:    map[string]any{authz.MetaEnvironmentAggregate: true},
 	}, authz.PermImageUpdatesApply, h.RunUpdater)
 
 	middleware.RegisterWithPermission(api, huma.Operation{
@@ -77,6 +78,17 @@ func RegisterUpdater(api huma.API, updaterService *UpdaterService, appCtx handle
 		Security:    handlerutil.DefaultOperationSecurity(),
 		Metadata:    map[string]any{authz.MetaEnvironmentAggregate: true},
 	}, authz.PermImageUpdatesList, h.GetUpdaterHistory)
+
+	middleware.RegisterWithPermission(api, huma.Operation{
+		OperationID: "get-updater-overview",
+		Method:      http.MethodGet,
+		Path:        "/agents/{id}/updater/overview",
+		Summary:     "Get updater overview",
+		Description: "Summarize applied container updates: totals, daily trend, most updated containers and projects, and recent updates",
+		Tags:        []string{"Updater"},
+		Security:    handlerutil.DefaultOperationSecurity(),
+		Metadata:    map[string]any{authz.MetaEnvironmentAggregate: true},
+	}, authz.PermImageUpdatesList, h.GetUpdaterOverview)
 
 	acceptedSchema := huma.SchemaFromType(api.OpenAPI().Components.Schemas, reflect.TypeFor[types.ApiResponse[types.Activity]]())
 	completedSchema := huma.SchemaFromType(api.OpenAPI().Components.Schemas, reflect.TypeFor[types.ApiResponse[*types.UpdaterResult]]())

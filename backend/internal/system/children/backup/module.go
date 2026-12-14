@@ -5,9 +5,10 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 
 	"getarcane.dev/arcane/v3/internal/middleware"
+	"getarcane.dev/arcane/v3/internal/system/children/backup/children/stats"
 	"getarcane.dev/arcane/v3/internal/system/children/backup/children/volumes"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
@@ -75,6 +76,20 @@ func RegisterRoutes(api huma.API, h *Handler) {
 	middleware.RegisterWithPermission(
 		api,
 		huma.Operation{
+			OperationID: "list-system-backup-options",
+			Method:      http.MethodGet,
+			Path:        "/backups/options",
+			Summary:     "List environments available to system backups",
+			Tags: []string{
+				"System Backups",
+			},
+		},
+		authz.PermSystemBackupsRead,
+		h.ListOptions,
+	)
+	middleware.RegisterWithPermission(
+		api,
+		huma.Operation{
 			OperationID: "update-system-backup-policies",
 			Method:      http.MethodPut,
 			Path:        "/backups/policies",
@@ -119,6 +134,20 @@ func RegisterRoutes(api huma.API, h *Handler) {
 	)
 	middleware.RegisterWithPermission(
 		api,
+		middleware.RequireGlobalAdmin(api, huma.Operation{
+			OperationID: "verify-system-backup-recovery-key",
+			Method:      http.MethodPost,
+			Path:        "/backups/recovery/key/verify",
+			Summary:     "Verify a recovery key opens the Arcane backup repositories",
+			Tags: []string{
+				"System Backups",
+			},
+		}),
+		authz.PermSystemBackupsRecoveryKey,
+		h.VerifyRecoveryKey,
+	)
+	middleware.RegisterWithPermission(
+		api,
 		huma.Operation{
 			OperationID:   "create-system-backup",
 			DefaultStatus: http.StatusAccepted,
@@ -138,7 +167,7 @@ func RegisterRoutes(api huma.API, h *Handler) {
 			OperationID: "discover-system-backups",
 			Method:      http.MethodPost,
 			Path:        "/backups/discover",
-			Summary:     "Discover Arcane system backups in S3",
+			Summary:     "Discover Arcane system backups in local storage or S3",
 			Tags: []string{
 				"System Backups",
 			},
@@ -208,5 +237,6 @@ func RegisterRoutes(api huma.API, h *Handler) {
 		h.Delete,
 	)
 
+	stats.RegisterRoutes(api, stats.NewHandler(kit.FromPtr(h.service).stats))
 	volumes.RegisterRoutes(api, volumes.NewHandler(kit.FromPtr(h.service).volumes, h.appCtx))
 }

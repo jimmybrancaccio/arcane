@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/x509"
 	"net"
 	"net/http"
 	"sync"
@@ -23,11 +24,8 @@ type (
 		cfg                    *Config
 		readinessProbe         func(context.Context) error
 		streamWindowMiB        func() int
-		errCh                  chan error
 		conn                   atomic.Pointer[connBox]
 		preference             atomic.Pointer[transportPreference]
-		sessionID              concurrency.Snapshot[string]
-		managerURL             string
 		managerGRPCAddr        string
 		agentInstanceID        string
 		reconnectInterval      time.Duration
@@ -50,7 +48,7 @@ type (
 		websocket bool
 	}
 
-	commandRoute struct {
+	CommandRoute struct {
 		Method      string
 		PathPattern string
 		CommandName string
@@ -65,17 +63,18 @@ type (
 	commandRouteNode struct {
 		static map[string]*commandRouteNode
 		param  *commandRouteNode
-		route  *commandRoute
+		route  *CommandRoute
 	}
 
 	commandRouteIndex map[commandRouteKey]*commandRouteNode
 
 	AgentTunnel struct {
-		ConnectedAt   time.Time
-		LastHeartbeat time.Time
-		Conn          TunnelConnection
-		HTTPClient    *http.Client
-		done          chan struct{}
+		ConnectedAt    time.Time
+		LastHeartbeat  time.Time
+		Conn           TunnelConnection
+		HTTPClient     *http.Client
+		deadlineClient *http.Client
+		done           chan struct{}
 
 		mux           *muxSession
 		Host          *AgentHostInfo
@@ -91,6 +90,7 @@ type (
 		closeOnce     sync.Once
 		leaseMu       sync.Mutex
 		leaseLapsed   bool
+		currentCA     bool
 	}
 
 	TunnelRegistry struct {
@@ -134,6 +134,7 @@ type (
 	streamIdentity struct {
 		environmentID string
 		securityMode  string
+		currentCA     bool
 	}
 
 	contextualServerStream struct {
@@ -188,7 +189,6 @@ type (
 	TunnelClientConfig struct {
 		Config          *Config
 		Handler         http.Handler
-		Errors          chan error
 		StreamWindowMiB func() int
 		ReadinessProbe  func(context.Context) error
 	}
@@ -206,6 +206,10 @@ type (
 
 	MTLS struct {
 		MTLSConfig
+
+		legacyCA atomic.Pointer[x509.Certificate]
+		// migrated holds environments that connected with a non-legacy certificate since startup.
+		migrated sync.Map
 	}
 
 	IssueClientOptions struct {
@@ -254,19 +258,16 @@ type (
 	}
 
 	TunnelMessage struct {
-		ID            string            `json:"id"`
 		Type          TunnelMessageType `json:"type"`
 		AgentToken    string            `json:"agent_token,omitempty"`
 		EnvironmentID string            `json:"environment_id,omitempty"`
 		Error         string            `json:"error,omitempty"`
 		SessionID     string            `json:"session_id,omitempty"`
-		ResumeSession string            `json:"resume_session,omitempty"`
 		AgentInstance string            `json:"agent_instance,omitempty"`
 		SecurityMode  string            `json:"security_mode,omitempty"`
 		Host          *AgentHostInfo    `json:"host,omitempty"`
 		Capabilities  []string          `json:"capabilities,omitempty"`
 		Accepted      bool              `json:"accepted,omitempty"`
-		DrainPrevious bool              `json:"drain_previous,omitempty"`
 	}
 
 	TunnelEvent struct {

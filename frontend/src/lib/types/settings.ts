@@ -15,6 +15,7 @@ export type Settings = {
 	autoUpdate: boolean;
 	autoUpdateInterval: number;
 	autoUpdateDelay?: number;
+	autoUpdateMode?: 'exclude' | 'include';
 	autoUpdateExcludedContainers?: string;
 	pollingEnabled: boolean;
 	imageEventWatcherEnabled: boolean;
@@ -49,6 +50,7 @@ export type Settings = {
 	featureSwarmEnabled?: boolean;
 	vulnerabilityScanInterval?: number;
 	autoHealEnabled?: boolean;
+	autoHealMode?: 'exclude' | 'include';
 	autoHealExcludedContainers?: string;
 	autoHealMaxRestarts?: number;
 	autoHealRestartWindow?: number;
@@ -155,6 +157,14 @@ export type Settings = {
 	registryTimeout: number;
 	registryTagTimeout: number;
 	proxyRequestTimeout: number;
+	containerOperationTimeout: number;
+	imageOperationTimeout: number;
+	volumeOperationTimeout: number;
+	networkOperationTimeout: number;
+	swarmOperationTimeout: number;
+	projectOperationTimeout: number;
+	projectTransferTimeout: number;
+	gitSyncTimeout: number;
 	http2ReceiveWindowMb?: number;
 	agentTunnelStreamWindowMb?: number;
 	buildProvider: 'local' | 'depot';

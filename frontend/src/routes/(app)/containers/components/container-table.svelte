@@ -3,14 +3,14 @@
 	import { resolve } from '$app/paths';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { mode } from 'mode-watcher';
-	import { PersistedState } from 'runed';
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 
 	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
-	import type { SortState, TableViewMode } from '#lib/components/arcane-table/arcane-table.types.svelte';
+	import type { GroupedData, SortState, TableViewMode } from '#lib/components/arcane-table/arcane-table.types.svelte';
 	import { iconBgClass, iconTextClass } from '#lib/components/arcane-table/cards/icon-variants.js';
 	import ActionMenuItem from '#lib/components/arcane-table/cells/action-menu-item.svelte';
+	import { containerStatusFilters } from '#lib/components/arcane-table/data.js';
 	import { environmentColumns } from '#lib/components/arcane-table/environment-column.js';
 	import type { ColumnSpec, BulkAction } from '#lib/components/arcane-table/index.js';
 	import { UniversalMobileCard } from '#lib/components/arcane-table/index.js';
@@ -19,7 +19,6 @@
 	import IconImage from '#lib/components/icon-image.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
 	import ImageUpdateItem from '#lib/components/image-update-item.svelte';
-	import ResourceName from '#lib/components/resource-name.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -37,6 +36,7 @@
 		ImagesIcon,
 		NetworksIcon,
 		ProjectsIcon,
+		EnvironmentsIcon,
 		InspectIcon,
 		UpdateIcon,
 		RedeployIcon,
@@ -44,7 +44,8 @@
 		ZapIcon,
 		AlertIcon,
 		InfoIcon,
-		HealthIcon
+		HealthIcon,
+		LayersIcon
 	} from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
@@ -56,11 +57,26 @@
 	import { hasPermission } from '#lib/utils/auth.js';
 	import { hasAnyLoadingState } from '#lib/utils/bulk-actions.js';
 	import { createContainerUpdateActivityTracker } from '#lib/utils/container-update-activities.js';
-	import { COMPOSE_PROJECT_LABEL, getContainerIpAddresses, getThemedIconUrl, parseImageRef } from '#lib/utils/docker.js';
-	import { type EnvironmentPage, type EnvironmentRow, hasShownPermission, listScopes, rowKey } from '#lib/utils/environments.js';
+	import {
+		COMPOSE_PROJECT_LABEL,
+		SWARM_TASK_LABEL,
+		getContainerIpAddresses,
+		getThemedIconUrl,
+		parseImageRef
+	} from '#lib/utils/docker.js';
+	import {
+		type EnvironmentPage,
+		type EnvironmentRow,
+		environmentName,
+		hasShownPermission,
+		listScopes,
+		rowKey
+	} from '#lib/utils/environments.js';
 	import { formatDateTimeShort } from '#lib/utils/formatting.js';
 	import { quadletUnitHref } from '#lib/utils/podman.js';
+	import { userPreferenceState } from '#lib/utils/user-preferences.js';
 
+	import { ContainerHostnames } from '../container-hostnames.svelte';
 	import { createContainerActions } from '../container-table.actions';
 	import {
 		containerSortValue,
@@ -77,6 +93,7 @@
 	import ContainerStatsCell from './container-stats-cell.svelte';
 	import { ContainerStatsManager } from './container-stats-manager.svelte';
 	import ContainerStatsSync from './container-stats-sync.svelte';
+	import ContainerTableName from './container-table-name.svelte';
 	import KillContainerDialog from './kill-container-dialog.svelte';
 
 	type FieldVisibility = Record<string, boolean>;
@@ -142,6 +159,7 @@
 
 	const resourceRefreshIntervalMs = 5000;
 	const resourcePoller = new ContainerResourcePoller(resourceRefreshIntervalMs);
+	const ENVIRONMENT_GROUP_PREFIX = 'environment:';
 	const defaultSort: SortState = { column: 'created', direction: 'desc' };
 
 	function isResourceSort(sort: SearchPaginationSortRequest['sort']): boolean {
@@ -228,11 +246,13 @@
 		return (customSettings['showInternalContainers'] as boolean) ?? false;
 	});
 	let showHidden = $derived((customSettings['showHiddenContainers'] as boolean) ?? false);
+	const showSwarmTaskHostnames = $derived(customSettings['showSwarmTaskHostnames'] === true);
+	const groupByEnvironment = $derived(customSettings['groupByEnvironment'] === true);
 	let hideExposedPorts = $derived.by(() => {
 		return (customSettings['hideExposedPorts'] as boolean) ?? false;
 	});
-	let collapsedGroupsState = $state<PersistedState<Record<string, boolean>> | null>(null);
-	let collapsedGroups = $derived(collapsedGroupsState?.current ?? {});
+	const collapsedGroupsState = userPreferenceState('containerGroupsCollapsed', {});
+	let collapsedGroups = $derived(collapsedGroupsState.current);
 	let columnVisibility = $state<Record<string, boolean>>({});
 	let viewMode = $state<TableViewMode>('list');
 	const backendGroupedRows = $derived(
@@ -241,6 +261,19 @@
 			items: group.items
 		})) ?? null
 	);
+	const tableGroupedRows = $derived.by((): GroupedData<ContainerRow>[] | null => {
+		if (groupByProject) return backendGroupedRows;
+		if (!groupByEnvironment) return null;
+		// Keyed by id: environment names are not unique.
+		return Array.from(
+			Map.groupBy(containers.data ?? [], (row) => row.environmentId),
+			([environmentId, items]) => ({
+				groupName: `${ENVIRONMENT_GROUP_PREFIX}${environmentId}`,
+				label: environmentName(environmentId),
+				items
+			})
+		);
+	});
 
 	const shouldConnect = $derived.by(() => {
 		if (!resourcesCurrent || resourceSortActive) {
@@ -259,6 +292,35 @@
 	});
 
 	const resourcesCurrent = $derived(scope === environmentStore.shownKey);
+	const hostnameHintId = $props.id();
+	const hostnames = new ContainerHostnames();
+	onDestroy(() => hostnames.destroy());
+
+	function watchHostname(item: ContainerRow) {
+		if (
+			showSwarmTaskHostnames &&
+			resourcesCurrent &&
+			!loading &&
+			item.labels?.[SWARM_TASK_LABEL] &&
+			hasPermission('containers:read', item.environmentId)
+		) {
+			return hostnames.watch(item);
+		}
+		return undefined;
+	}
+
+	export async function retryHostnames() {
+		if (showSwarmTaskHostnames && resourcesCurrent) {
+			await hostnames.retryFailures();
+		}
+	}
+
+	function displayedContainerName(item: ContainerRow) {
+		if (showSwarmTaskHostnames && hasPermission('containers:read', item.environmentId)) {
+			return hostnames.get(item) || getContainerDisplayName(item);
+		}
+		return getContainerDisplayName(item);
+	}
 
 	const activeUpdateKeys = $derived(activityStore.activeUpdateKeys);
 
@@ -316,10 +378,12 @@
 		killTarget = container;
 	}
 
-	onMount(() => {
-		updateTableMounted = true;
-		const unsubscribeActivities = activityStore.subscribeActivities(updateActivities.observe);
-		collapsedGroupsState = new PersistedState<Record<string, boolean>>('container-groups-collapsed', {});
+	let tablePreferencesReady = $state(false);
+
+	function setTablePreferencesReady(ready: boolean) {
+		const wasReady = tablePreferencesReady;
+		tablePreferencesReady = ready;
+		if (!ready || wasReady) return;
 
 		const persistedInternal = (customSettings['showInternalContainers'] as boolean) ?? false;
 		const persistedHidden = (customSettings['showHiddenContainers'] as boolean) ?? false;
@@ -338,6 +402,12 @@
 			};
 		}
 		requestOptions = withSupportedSort(requestOptions);
+	}
+
+	onMount(() => {
+		updateTableMounted = true;
+		const unsubscribeActivities = activityStore.subscribeActivities(updateActivities.observe);
+		if (!resourceSortSupported) tablePreferences?.persistSort(requestOptions?.sort);
 
 		return () => {
 			updateTableMounted = false;
@@ -347,7 +417,8 @@
 	});
 
 	function setGroupByProject(value: boolean) {
-		customSettings = { ...customSettings, groupByProject: value };
+		// The two groupings are mutually exclusive.
+		customSettings = { ...customSettings, groupByProject: value, ...(value && { groupByEnvironment: false }) };
 		tablePreferences?.persistCustomSettings(customSettings);
 		groupByProject = value;
 		requestOptions = {
@@ -356,8 +427,13 @@
 		};
 	}
 
+	function setGroupByEnvironment(value: boolean) {
+		if (value && groupByProject) setGroupByProject(false);
+		customSettings = { ...customSettings, groupByEnvironment: value };
+		tablePreferences?.persistCustomSettings(customSettings);
+	}
+
 	function toggleGroup(groupName: string) {
-		if (!collapsedGroupsState) return;
 		collapsedGroupsState.current = {
 			...collapsedGroupsState.current,
 			// Groups with no recorded state render collapsed, so toggle from that default
@@ -412,7 +488,13 @@
 			card: 'meter',
 			cell: MemoryCell
 		},
-		{ accessorKey: 'status', title: m.common_status(), card: 'footerEnd', cell: StatusCell },
+		{
+			accessorKey: 'status',
+			title: m.common_status(),
+			card: 'footerEnd',
+			cell: StatusCell,
+			filterOptions: containerStatusFilters
+		},
 		{
 			accessorKey: 'networkSettings',
 			id: 'ipAddress',
@@ -553,8 +635,8 @@
 		return actions;
 	});
 
-	function getGroupIcon(_groupName: string) {
-		return ProjectsIcon;
+	function getGroupIcon(groupName: string) {
+		return groupName.startsWith(ENVIRONMENT_GROUP_PREFIX) ? EnvironmentsIcon : ProjectsIcon;
 	}
 
 	function getGroupName(item: ContainerRow): string {
@@ -737,7 +819,8 @@
 {/snippet}
 
 {#snippet NameCell({ item, view }: { item: ContainerRow; view: TableViewMode })}
-	{@const displayName = getContainerDisplayName(item)}
+	{@const dockerName = getContainerDisplayName(item)}
+	{@const name = displayedContainerName(item)}
 	{@const iconUrl = getThemedIconUrl(item, mode.current)}
 	{@const projectLabel = groupByProject ? undefined : item.labels?.[COMPOSE_PROJECT_LABEL]}
 	{@const iconVariant = getContainerIconVariant(item.state)}
@@ -755,7 +838,7 @@
 			/>
 			<div class="flex min-w-0 flex-col">
 				<div class="flex min-w-0 items-center gap-2">
-					<ResourceName name={displayName} {href} />
+					<ContainerTableName {name} {dockerName} {href} watchHostname={() => watchHostname(item)} />
 					{@render NameBadges(item)}
 				</div>
 				{#if projectLabel}
@@ -776,7 +859,7 @@
 			/>
 			<div class="flex min-w-0 flex-1 flex-col">
 				<div class="flex min-w-0 items-center gap-2">
-					<ResourceName name={displayName} {href} class="font-medium" />
+					<ContainerTableName {name} {dockerName} {href} class="font-medium" watchHostname={() => watchHostname(item)} />
 					{@render NameBadges(item)}
 					{#if projectLabel}
 						<Badge variant="gray" size="sm" class="max-w-40" title={projectLabel}>
@@ -900,7 +983,12 @@
 {/snippet}
 
 {#snippet ContainerMobileName(item: ContainerRow)}
-	<ResourceName name={getContainerDisplayName(item)} maxWidth="full" />
+	<ContainerTableName
+		name={displayedContainerName(item)}
+		dockerName={getContainerDisplayName(item)}
+		maxWidth="full"
+		watchHostname={() => watchHostname(item)}
+	/>
 {/snippet}
 
 {#snippet ContainerMobileCardSnippet({
@@ -921,7 +1009,7 @@
 				alt: getContainerDisplayName(item)
 			};
 		}}
-		title={(item) => getContainerDisplayName(item)}
+		title={displayedContainerName}
 		titleContent={ContainerMobileName}
 		subtitle={(item) => ((mobileFieldVisibility['id'] ?? true) && item.id.length > 12 ? item.id : null)}
 		badges={[
@@ -1168,7 +1256,7 @@
 	{/if}
 {/snippet}
 
-{#if !resourceSortSupported && !groupByProject}
+{#if !resourceSortSupported && !groupByProject && environmentStore.shown.length > 0}
 	<Alert.Root class="mb-4">
 		<InfoIcon class="size-4" />
 		<Alert.Title>{m.containers_resource_sort_unsupported()}</Alert.Title>
@@ -1192,6 +1280,7 @@
 	bind:customSettings
 	bind:columnVisibility
 	bind:viewMode
+	bind:preferencesReady={() => tablePreferencesReady, setTablePreferencesReady}
 	{withoutFilters}
 	{loading}
 	{onRetry}
@@ -1202,9 +1291,10 @@
 	rowActions={RowActions}
 	mobileCard={ContainerMobileCardSnippet}
 	customViewOptions={CustomViewOptions}
-	groupedRows={groupByProject ? backendGroupedRows : null}
+	viewActions={GroupByMenu}
+	groupedRows={tableGroupedRows}
 	groupBy={groupByProject && !backendGroupedRows ? getGroupName : undefined}
-	groupIcon={groupByProject ? getGroupIcon : undefined}
+	groupIcon={groupByEnvironment || groupByProject ? getGroupIcon : undefined}
 	groupCollapsedState={collapsedGroups}
 	onGroupToggle={toggleGroup}
 >
@@ -1214,8 +1304,19 @@
 </ArcaneTable>
 
 {#snippet CustomViewOptions()}
-	<DropdownMenu.CheckboxItem checked={groupByProject} onCheckedChange={(v) => setGroupByProject(!!v)}>
-		{m.containers_group_by_project()}
+	<DropdownMenu.CheckboxItem
+		checked={showSwarmTaskHostnames}
+		aria-label={m.show_swarm_task_hostnames()}
+		aria-describedby={hostnameHintId}
+		onCheckedChange={(value) => {
+			customSettings = { ...customSettings, showSwarmTaskHostnames: !!value };
+			tablePreferences?.persistCustomSettings(customSettings);
+		}}
+	>
+		<span class="flex flex-col">
+			<span>{m.show_swarm_task_hostnames()}</span>
+			<span id={hostnameHintId} class="text-xs text-muted-foreground">{m.search_and_sort_use_docker_names()}</span>
+		</span>
 	</DropdownMenu.CheckboxItem>
 	<DropdownMenu.CheckboxItem
 		checked={showInternal}
@@ -1238,6 +1339,31 @@
 	>
 		{m.containers_hide_unexposed_ports()}
 	</DropdownMenu.CheckboxItem>
+{/snippet}
+
+{#snippet GroupByMenu()}
+	<DropdownMenu.Root>
+		<DropdownMenu.Trigger>
+			{#snippet child({ props })}
+				<ArcaneButton
+					{...props}
+					action="base"
+					tone="ghost"
+					icon={LayersIcon}
+					customLabel={m.group_by()}
+					class="border border-input hover:bg-card/60 hover:text-inherit"
+				/>
+			{/snippet}
+		</DropdownMenu.Trigger>
+		<DropdownMenu.Content align="end">
+			<DropdownMenu.CheckboxItem checked={groupByProject} onCheckedChange={(v) => setGroupByProject(!!v)}>
+				{m.project()}
+			</DropdownMenu.CheckboxItem>
+			<DropdownMenu.CheckboxItem checked={groupByEnvironment} onCheckedChange={(v) => setGroupByEnvironment(!!v)}>
+				{m.environment()}
+			</DropdownMenu.CheckboxItem>
+		</DropdownMenu.Content>
+	</DropdownMenu.Root>
 {/snippet}
 
 {#if killTarget}

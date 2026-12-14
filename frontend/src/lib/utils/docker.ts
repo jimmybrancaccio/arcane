@@ -10,6 +10,7 @@ import { instantEpochMilliseconds } from '#lib/utils/formatting.js';
 export const COMPOSE_PROJECT_LABEL = 'com.docker.compose.project';
 export const COMPOSE_SERVICE_LABEL = 'com.docker.compose.service';
 export const SWARM_STACK_LABEL = 'com.docker.stack.namespace';
+export const SWARM_TASK_LABEL = 'com.docker.swarm.task.id';
 
 export function getManagedByLabel(labels?: Record<string, string> | null): string | undefined {
 	return labels?.[COMPOSE_PROJECT_LABEL] || labels?.[SWARM_STACK_LABEL] || undefined;
@@ -24,19 +25,6 @@ export function calculateCPUPercent(stats: ContainerStats | null): number {
 	if (systemDelta > 0 && cpuDelta > 0) {
 		const cpuPercent = (cpuDelta / systemDelta) * 100.0;
 		return Math.min(Math.max(cpuPercent, 0), 100);
-	}
-	return 0;
-}
-
-export function calculateMemoryPercent(stats: ContainerStats | null): number {
-	if (!stats?.memory_stats) return 0;
-
-	const usage = calculateMemoryUsage(stats);
-	const limit = stats.memory_stats.limit || 0;
-
-	if (limit > 0) {
-		const percent = (usage / limit) * 100;
-		return Math.min(Math.max(percent, 0), 100);
 	}
 	return 0;
 }
@@ -227,7 +215,7 @@ export function isVulnerabilityScanInProgress(status?: string | null): boolean {
 	return SCAN_IN_PROGRESS_STATUSES.has(status);
 }
 
-export function isLikelyStaleFailedSummary(
+function isLikelyStaleFailedSummary(
 	summary: VulnerabilityScanSummary,
 	scanRequestedAt?: string | number | Temporal.Instant | null,
 	staleFailureGraceMs = 1500

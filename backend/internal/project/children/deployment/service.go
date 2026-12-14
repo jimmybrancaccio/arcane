@@ -9,9 +9,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"path/filepath"
 	"slices"
 
-	composetypes "github.com/compose-spec/compose-go/v2/types"
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
 
 	"kit.getarcane.app/acfs"
@@ -19,7 +20,8 @@ import (
 	kitfs "kit.getarcane.app/fs"
 	"kit.getarcane.app/updater/refs"
 
-	"getarcane.dev/arcane/v3/internal/docker"
+	"getarcane.dev/arcane/v3/internal/build"
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/image"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/types/v3"
@@ -29,16 +31,17 @@ type (
 	Builder interface {
 		BuildImage(ctx context.Context, environmentID string, req buildtypes.BuildRequest, progressWriter io.Writer, serviceName string, user *types.Actor) (*buildtypes.BuildResult, error)
 		BuildSettings() buildtypes.BuildSettings
+		RebuildFromSource(ctx context.Context, imageRef string, options build.SourceRebuildOptions) (bool, error)
 	}
 
 	Service struct {
 		imageService  *image.ImageService
-		dockerService *docker.DockerClientService
+		dockerService *dockerInternal.DockerClientService
 		buildService  Builder
 	}
 )
 
-func New(imageService *image.ImageService, dockerService *docker.DockerClientService, buildService Builder) *Service {
+func New(imageService *image.ImageService, dockerService *dockerInternal.DockerClientService, buildService Builder) *Service {
 	return &Service{
 		imageService:  imageService,
 		dockerService: dockerService,
@@ -46,7 +49,7 @@ func New(imageService *image.ImageService, dockerService *docker.DockerClientSer
 	}
 }
 
-func (s *Service) NamespaceDependents(ctx context.Context, compProj *composetypes.Project, services []string) (running, stopped []string) {
+func (s *Service) NamespaceDependents(ctx context.Context, compProj *composeTypes.Project, services []string) (running, stopped []string) {
 	if len(services) == 0 {
 		return nil, nil
 	}
@@ -54,9 +57,13 @@ func (s *Service) NamespaceDependents(ctx context.Context, compProj *composetype
 	if len(deps) == 0 {
 		return nil, nil
 	}
+	dockerHost, err := s.dockerService.DockerHost()
+	if err != nil {
+		return deps, nil
+	}
 	summaries, err := projects.ComposePs(ctx, types.ComposePsOptions{
 		Project:    compProj,
-		DockerHost: s.dockerService.DockerHost(),
+		DockerHost: dockerHost,
 		Services:   deps,
 		All:        true,
 	})
@@ -79,11 +86,37 @@ func (s *Service) NamespaceDependents(ctx context.Context, compProj *composetype
 	return running, stopped
 }
 
+// RebuildSourceServices rebuilds the selected build services whose Git source has moved on.
+func (s *Service) RebuildSourceServices(ctx context.Context, compProj *composeTypes.Project, services []string, progress io.Writer, user *types.Actor) error {
+	selected := projects.NormalizeBuildSelections(services)
+	for _, name := range slices.Sorted(maps.Keys(compProj.Services)) {
+		svc := compProj.Services[name]
+		if svc.Build == nil || svc.Image == "" || !projects.ServiceSelected(selected, name) {
+			continue
+		}
+		if _, err := s.buildService.RebuildFromSource(ctx, svc.Image, build.SourceRebuildOptions{
+			Progress:    progress,
+			User:        cmp.Or(user, &types.SystemUser),
+			ScanCurrent: false,
+		}); err != nil {
+			return fmt.Errorf("rebuild service %s from source: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func (s *Service) ImageOperations(user *types.Actor, credentials []types.ContainerRegistryCredential, pinnedImages map[string]string) types.ComposeImageOperations {
 	return types.ComposeImageOperations{
 		Exists:     s.imageService.ImageExistsLocally,
 		LastTagged: s.imageService.ImageLastTagTime,
 		Pull: func(ctx context.Context, ref string, progress io.Writer) error {
+			if handled, err := s.buildService.RebuildFromSource(ctx, ref, build.SourceRebuildOptions{
+				Progress:    progress,
+				User:        cmp.Or(user, &types.SystemUser),
+				ScanCurrent: false,
+			}); handled || err != nil {
+				return err
+			}
 			return s.imageService.Pull(ctx, image.PullRequest{
 				Ref:         cmp.Or(pinnedImages[refs.NormalizeImageUpdateRef(ref)], ref),
 				Tag:         ref,
@@ -102,10 +135,10 @@ func (s *Service) ImageOperations(user *types.Actor, credentials []types.Contain
 
 // PrepareProjectBindDirectories creates missing bind sources as Arcane's user, not root (#4132).
 func PrepareProjectBindDirectories(projectPath string) projects.PrepareProjectFunc {
-	return func(ctx context.Context, project *composetypes.Project) error {
+	return func(ctx context.Context, project *composeTypes.Project) error {
 		for _, serviceName := range slices.Sorted(maps.Keys(project.Services)) {
 			for _, volume := range project.Services[serviceName].Volumes {
-				if volume.Type != composetypes.VolumeTypeBind || volume.Source == "" {
+				if volume.Type != composeTypes.VolumeTypeBind || volume.Source == "" || !filepath.IsAbs(volume.Source) {
 					continue
 				}
 				if volume.Bind != nil && !bool(volume.Bind.CreateHostPath) {

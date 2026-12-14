@@ -3,6 +3,7 @@
 	import { toast } from 'svelte-sonner';
 
 	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
+	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { CopyButton } from '#lib/components/ui/copy-button/index.js';
 	import * as InputGroup from '#lib/components/ui/input-group/index.js';
@@ -17,6 +18,7 @@
 	import type { SwarmInitRequest, SwarmJoinRequest, SwarmUpdateRequest } from '#lib/types/swarm.js';
 	import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
+	import { parseList } from '#lib/utils/form-parsers.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
 	let { environmentId, onChanged }: { environmentId: string; onChanged?: () => void | Promise<void> } = $props();
@@ -103,13 +105,6 @@
 		}
 	}
 
-	function splitCsv(input: string): string[] {
-		return input
-			.split(',')
-			.map((value) => value.trim())
-			.filter(Boolean);
-	}
-
 	function loadCurrentSpec() {
 		const currentSpec = swarmInfo?.spec ?? {};
 		specDraft = JSON.stringify(currentSpec, null, 2);
@@ -153,7 +148,7 @@
 	}
 
 	async function handleJoin() {
-		const remoteAddrs = splitCsv(joinForm.remoteAddrs);
+		const remoteAddrs = parseList(joinForm.remoteAddrs);
 		if (remoteAddrs.length === 0 || !joinForm.joinToken.trim()) {
 			toast.error(m.swarm_cluster_join_required_error());
 			return;
@@ -178,16 +173,27 @@
 		});
 	}
 
-	async function handleLeave() {
-		isLoading.leave = true;
-		await handleApiResultWithCallbacks({
-			result: await tryCatch(swarmService.leaveSwarm({ force: leaveForce }, environmentId)),
-			message: m.swarm_cluster_leave_failed(),
-			setLoadingState: (value) => (isLoading.leave = value),
-			onSuccess: async () => {
-				toast.success(m.swarm_cluster_leave_success());
-				securityDialogOpen = false;
-				await refresh();
+	function handleLeave() {
+		const force = leaveForce;
+		openConfirmDialog({
+			title: m.swarm_cluster_leave_action(),
+			message: force ? m.leave_swarm_force_confirm_message() : m.leave_swarm_confirm_message(),
+			confirm: {
+				label: m.swarm_cluster_leave_action(),
+				destructive: true,
+				action: async () => {
+					isLoading.leave = true;
+					await handleApiResultWithCallbacks({
+						result: await tryCatch(swarmService.leaveSwarm({ force }, environmentId)),
+						message: m.swarm_cluster_leave_failed(),
+						setLoadingState: (value) => (isLoading.leave = value),
+						onSuccess: async () => {
+							toast.success(m.swarm_cluster_leave_success());
+							securityDialogOpen = false;
+							await refresh();
+						}
+					});
+				}
 			}
 		});
 	}
@@ -212,23 +218,33 @@
 		});
 	}
 
-	async function handleRotateTokens() {
-		isLoading.rotateTokens = true;
-		await handleApiResultWithCallbacks({
-			result: await tryCatch(
-				swarmService.rotateSwarmJoinTokens(
-					{
-						rotateManagerToken: true,
-						rotateWorkerToken: true
-					},
-					environmentId
-				)
-			),
-			message: m.swarm_cluster_rotate_tokens_failed(),
-			setLoadingState: (value) => (isLoading.rotateTokens = value),
-			onSuccess: async () => {
-				toast.success(m.swarm_cluster_rotate_tokens_success());
-				await refresh();
+	function handleRotateTokens() {
+		openConfirmDialog({
+			title: m.swarm_cluster_rotate_tokens(),
+			message: m.rotate_join_tokens_confirm_message(),
+			confirm: {
+				label: m.swarm_cluster_rotate_tokens(),
+				destructive: true,
+				action: async () => {
+					isLoading.rotateTokens = true;
+					await handleApiResultWithCallbacks({
+						result: await tryCatch(
+							swarmService.rotateSwarmJoinTokens(
+								{
+									rotateManagerToken: true,
+									rotateWorkerToken: true
+								},
+								environmentId
+							)
+						),
+						message: m.swarm_cluster_rotate_tokens_failed(),
+						setLoadingState: (value) => (isLoading.rotateTokens = value),
+						onSuccess: async () => {
+							toast.success(m.swarm_cluster_rotate_tokens_success());
+							await refresh();
+						}
+					});
+				}
 			}
 		});
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,7 +16,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 
 	"getarcane.dev/types/v3"
@@ -30,6 +31,8 @@ type (
 		Resolve EnvironmentResolver
 		Path    string
 		IDs     []string
+		Body    []byte
+		Timeout time.Duration // optional per-environment timeout; defaults to environmentRequestTimeout
 	}
 
 	EnvironmentResult[R any] struct {
@@ -43,6 +46,8 @@ type (
 	}
 
 	environmentScopeKey struct{}
+
+	EnvironmentParentUserKey struct{}
 
 	environmentOutcome[R any] struct {
 		value R
@@ -87,7 +92,7 @@ func CollectEnvironments[R any](ctx context.Context, overrides url.Values) (Envi
 		return EnvironmentCollection[R]{}, errors.New("request has no environment scope")
 	}
 
-	collectCtx, cancel := context.WithTimeout(ctx, environmentRequestTimeout)
+	collectCtx, cancel := context.WithTimeout(ctx, cmp.Or(scope.Timeout, environmentRequestTimeout))
 	defer cancel()
 	outcomes := make([]environmentOutcome[R], len(scope.IDs))
 	var group errgroup.Group
@@ -164,7 +169,12 @@ func dispatchEnvironment[R any](ctx context.Context, scope *EnvironmentScope, id
 	if err != nil {
 		return value, fmt.Errorf("invalid environment path: %w", err)
 	}
+	return DispatchRequest[R](ctx, scope, target)
+}
 
+// DispatchRequest serves target in-process as the caller of scope.Request and decodes the JSON response.
+// ctx must carry a deadline.
+func DispatchRequest[R any](ctx context.Context, scope *EnvironmentScope, target *url.URL) (value R, err error) {
 	deadline, _ := ctx.Deadline()
 	requestCtx, cancel := context.WithDeadline(scope.Request.Context(), deadline)
 	defer cancel()
@@ -179,18 +189,19 @@ func dispatchEnvironment[R any](ctx context.Context, scope *EnvironmentScope, id
 
 	writer := &boundedResponseWriter{header: http.Header{}}
 	scope.Handler.ServeHTTP(writer, (&http.Request{
-		Method:     scope.Request.Method,
-		URL:        target,
-		Proto:      scope.Request.Proto,
-		ProtoMajor: scope.Request.ProtoMajor,
-		ProtoMinor: scope.Request.ProtoMinor,
-		Header:     header,
-		Body:       http.NoBody,
-		Host:       scope.Request.Host,
-		RemoteAddr: scope.Request.RemoteAddr,
-		RequestURI: target.RequestURI(),
-		TLS:        scope.Request.TLS,
-	}).WithContext(WithEnvironmentScope(requestCtx, nil)))
+		Method:        scope.Request.Method,
+		URL:           target,
+		Proto:         scope.Request.Proto,
+		ProtoMajor:    scope.Request.ProtoMajor,
+		ProtoMinor:    scope.Request.ProtoMinor,
+		Header:        header,
+		Body:          io.NopCloser(bytes.NewReader(scope.Body)),
+		ContentLength: int64(len(scope.Body)),
+		Host:          scope.Request.Host,
+		RemoteAddr:    scope.Request.RemoteAddr,
+		RequestURI:    target.RequestURI(),
+		TLS:           scope.Request.TLS,
+	}).WithContext(WithEnvironmentScope(context.WithValue(requestCtx, EnvironmentParentUserKey{}, ctx.Value(types.CurrentUserContextKey{})), nil)))
 	status := cmp.Or(writer.status, http.StatusOK)
 	switch {
 	case writer.overflow:

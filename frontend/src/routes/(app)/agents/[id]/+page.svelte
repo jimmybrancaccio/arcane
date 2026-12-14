@@ -17,6 +17,7 @@
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import { featureDefinitions } from '#lib/config/features.js';
 	import { useEasyJoinCandidates } from '#lib/hooks/use-easy-join-candidates.svelte.js';
+	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import { AlertIcon, ResetIcon, ConnectionIcon, SettingsIcon, InfoIcon, JobsIcon } from '#lib/icons/index.js';
 	import TabbedPageLayout from '#lib/layouts/tabbed-page-layout.svelte';
@@ -326,6 +327,8 @@
 		})
 	);
 
+	useUnsavedChangesGuard(() => settingsForm.hasChanges);
+
 	async function reloadEnvironmentData() {
 		await featureStore.refresh([environment.id]);
 		if (environment.id !== '0' && isCurrentlyOnline) await versionQuery.refetch();
@@ -357,7 +360,7 @@
 			const synced = await tryCatch(environmentManagementService.sync(environment.id));
 			if (synced.error !== null) {
 				console.error('Failed to sync environment:', synced.error);
-				toast.error(m.sync_environment_failed());
+				toast.error(m.sync_environment_failed(), { description: extractApiErrorMessage(synced.error) });
 				return;
 			}
 			toast.success(m.sync_environment_success());

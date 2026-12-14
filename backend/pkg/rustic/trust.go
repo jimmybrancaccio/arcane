@@ -9,15 +9,15 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/mount"
-	"github.com/moby/moby/client"
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyMount "github.com/moby/moby/api/types/mount"
+	mobyClient "github.com/moby/moby/client"
 
 	"kit.getarcane.app/acfs"
 	"kit.getarcane.app/docker"
 	"kit.getarcane.app/fs"
-	"kit.getarcane.app/sys/cgroup"
 
+	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/volumes"
 )
 
@@ -94,7 +94,7 @@ func trustBundle(ctx context.Context) []byte {
 	return bundle.Bytes()
 }
 
-func TrustMounts(ctx context.Context, dockerClient *client.Client, directory string, arcaneMounts []container.MountPoint) ([]mount.Mount, error) {
+func TrustMounts(ctx context.Context, dockerClient *mobyClient.Client, directory string, arcaneMounts []mobyContainer.MountPoint) ([]mobyMount.Mount, error) {
 	bundle := trustBundle(ctx)
 	if len(bundle) == 0 {
 		return nil, nil
@@ -111,9 +111,9 @@ func TrustMounts(ctx context.Context, dockerClient *client.Client, directory str
 			return nil, fmt.Errorf("failed to write CA certificates for Rustic container: %w", err)
 		}
 	}
-	if _, containerErr := cgroup.CurrentContainerID(); containerErr != nil {
-		return []mount.Mount{{
-			Type:     mount.TypeBind,
+	if !selfcontainer.RunningInContainer() {
+		return []mobyMount.Mount{{
+			Type:     mobyMount.TypeBind,
 			Source:   bundlePath,
 			Target:   TrustBundlePath,
 			ReadOnly: true,
@@ -124,13 +124,17 @@ func TrustMounts(ctx context.Context, dockerClient *client.Client, directory str
 		slog.WarnContext(ctx, "Arcane's data directory is not a bind or named volume mount; Rustic runs without Arcane's CA certificates", "path", bundlePath)
 		return nil, nil
 	}
-	mounts, err := volumes.BindSubpaths(ctx, dockerClient, []mount.Mount{{
+	volumeOptions := resolved.VolumeOptions
+	if volumeOptions != nil {
+		volumeOptions = &mobyMount.VolumeOptions{Subpath: volumeOptions.Subpath, NoCopy: true}
+	}
+	mounts, err := volumes.BindSubpaths(ctx, dockerClient, []mobyMount.Mount{{
 		Type:          resolved.Type,
 		Source:        resolved.Source,
 		Target:        resolved.Target,
 		ReadOnly:      true,
 		BindOptions:   resolved.BindOptions,
-		VolumeOptions: resolved.VolumeOptions,
+		VolumeOptions: volumeOptions,
 	}})
 	if err != nil {
 		return nil, fmt.Errorf("failed to mount CA certificates for Rustic container: %w", err)

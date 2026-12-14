@@ -7,15 +7,14 @@ import (
 	"slices"
 	"strings"
 
-	composetypes "github.com/compose-spec/compose-go/v2/types"
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/containerd/platforms"
+	"github.com/distribution/reference"
 	composeapi "github.com/docker/compose/v5/pkg/api"
-	"github.com/moby/moby/api/types/image"
-	"github.com/moby/moby/client"
+	mobyImage "github.com/moby/moby/api/types/image"
+	mobyClient "github.com/moby/moby/client"
 
-	"kit.getarcane.app"
-
-	"getarcane.dev/types/v3"
+	kit "kit.getarcane.app"
 )
 
 func ParseImageRefsJSON(raw string) []string {
@@ -38,18 +37,16 @@ func MarshalImageRefsJSON(refs []string) string {
 	return kit.Ternary(err != nil, "", string(data))
 }
 
-func ImageRefsFromComposeServices(services composetypes.Services) []string {
+func ImageRefsFromComposeServices(services composeTypes.Services) []string {
 	serviceNames := slices.Sorted(maps.Keys(services))
-
-	serviceConfigs := make([]composetypes.ServiceConfig, 0, len(services))
-	for _, name := range serviceNames {
-		serviceConfigs = append(serviceConfigs, services[name])
-	}
-
-	return ImageRefsFromComposeConfigs(serviceConfigs)
+	return uniqueImageRefs(len(serviceNames), func(yield func(string)) {
+		for _, name := range serviceNames {
+			yield(services[name].Image)
+		}
+	})
 }
 
-func BuildImageRefsFromComposeProject(project *composetypes.Project) []string {
+func BuildImageRefsFromComposeProject(project *composeTypes.Project) []string {
 	if project == nil {
 		return nil
 	}
@@ -70,7 +67,7 @@ func BuildImageRefsFromComposeProject(project *composetypes.Project) []string {
 			if jobs[name].Build == nil {
 				continue
 			}
-			yield(composeapi.GetImageNameOrDefault(composetypes.ServiceConfig{
+			yield(composeapi.GetImageNameOrDefault(composeTypes.ServiceConfig{
 				Name:          name,
 				ContainerSpec: jobs[name].ContainerSpec,
 				WorkloadSpec:  jobs[name].WorkloadSpec,
@@ -79,18 +76,10 @@ func BuildImageRefsFromComposeProject(project *composetypes.Project) []string {
 	})
 }
 
-func ImageRefsFromComposeConfigs(services []composetypes.ServiceConfig) []string {
+func ImageRefsFrom[T any](services []T, imageRef func(T) string) []string {
 	return uniqueImageRefs(len(services), func(yield func(string)) {
 		for _, svc := range services {
-			yield(svc.Image)
-		}
-	})
-}
-
-func ImageRefsFromRuntimeServices(services []types.ProjectRuntimeService) []string {
-	return uniqueImageRefs(len(services), func(yield func(string)) {
-		for _, svc := range services {
-			yield(svc.Image)
+			yield(imageRef(svc))
 		}
 	})
 }
@@ -101,12 +90,78 @@ func uniqueImageRefs(size int, collect func(yield func(string))) []string {
 	return kit.Unique(kit.TrimNonEmpty(refs))
 }
 
-func PullableImageRefs(project *composetypes.Project) []string {
+func canonicalImageRef(imageRef string) string {
+	trimmed := strings.TrimSpace(imageRef)
+	if trimmed == "" {
+		return ""
+	}
+	named, err := reference.ParseNormalizedNamed(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	return reference.TagNameOnly(named).String()
+}
+
+func PullableImageRefs(project *composeTypes.Project) []string {
+	return pullableImageRefs(project, false, func(string, string) bool { return true })
+}
+
+// RedeployPullImageRefs returns the image references a redeploy refreshes before
+// deploying. Compose always pulls the latest tag under the missing policy, so
+// those are refreshed whenever a service resolves to missing. Without a request
+// policy, services that declare no pull_policy refresh every tag.
+func RedeployPullImageRefs(project *composeTypes.Project, requestPullPolicy, defaultPullPolicy string) []string {
+	requestPullPolicy = NormalizeDeployPullPolicy(requestPullPolicy)
+	defaultPullPolicy = cmp.Or(NormalizeDeployPullPolicy(defaultPullPolicy), composeTypes.PullPolicyMissing)
+	resolve := func(pullPolicy string) string {
+		return cmp.Or(NormalizePullPolicy(pullPolicy), requestPullPolicy, defaultPullPolicy)
+	}
+	// The deploy pulls these anyway, so refreshing them here would pull twice.
+	// prepareDeployJobImages skips jobs with Build != nil, so exclude them here too.
+	deployPulled := make(map[string]struct{})
+	for _, ref := range pullableImageRefs(project, true, func(pullPolicy, _ string) bool {
+		return resolve(pullPolicy) == composeTypes.PullPolicyAlways
+	}) {
+		if key := canonicalImageRef(ref); key != "" {
+			deployPulled[key] = struct{}{}
+		}
+	}
+	return pullableImageRefs(project, false, func(pullPolicy, imageRef string) bool {
+		if resolve(pullPolicy) != composeTypes.PullPolicyMissing {
+			return false
+		}
+		if _, pulledOnDeploy := deployPulled[canonicalImageRef(imageRef)]; pulledOnDeploy {
+			return false
+		}
+		return (NormalizePullPolicy(pullPolicy) == "" && requestPullPolicy == "") || hasLatestTag(imageRef)
+	})
+}
+
+func hasLatestTag(imageRef string) bool {
+	named, err := reference.ParseNormalizedNamed(strings.TrimSpace(imageRef))
+	if err != nil {
+		return false
+	}
+	if _, pinned := named.(reference.Digested); pinned {
+		return false
+	}
+	tagged, ok := reference.TagNameOnly(named).(reference.Tagged)
+	return ok && tagged.Tag() == "latest"
+}
+
+func pullableImageRefs(project *composeTypes.Project, skipBuildJobs bool, include func(pullPolicy, imageRef string) bool) []string {
 	if project == nil {
 		return nil
 	}
-	return uniqueImageRefs(len(project.Services), func(yield func(string)) {
+	return uniqueImageRefs(len(project.Services), func(yieldAll func(string)) {
+		pullPolicy := ""
+		yield := func(imageRef string) {
+			if include(pullPolicy, imageRef) {
+				yieldAll(imageRef)
+			}
+		}
 		for _, service := range project.Services {
+			pullPolicy = service.PullPolicy
 			if service.Build == nil {
 				yield(service.Image)
 			}
@@ -114,17 +169,21 @@ func PullableImageRefs(project *composetypes.Project) []string {
 				yield(image)
 			}
 			for _, volume := range service.Volumes {
-				if volume.Type == composetypes.VolumeTypeImage {
+				if volume.Type == composeTypes.VolumeTypeImage {
 					yield(volume.Source)
 				}
 			}
 		}
 		for _, job := range project.Jobs {
+			if skipBuildJobs && job.Build != nil {
+				continue
+			}
+			pullPolicy = job.PullPolicy
 			if job.Build == nil {
 				yield(job.Image)
 			}
 			for _, volume := range job.Volumes {
-				if volume.Type == composetypes.VolumeTypeImage {
+				if volume.Type == composeTypes.VolumeTypeImage {
 					yield(volume.Source)
 				}
 			}
@@ -143,11 +202,11 @@ func RefreshComposeImageLabel(labels map[string]string, imageDigest string) {
 	}
 }
 
-func ComposeImageDigest(inspect client.ImageInspectResult) string {
+func ComposeImageDigest(inspect mobyClient.ImageInspectResult) string {
 	matcher := platforms.Default()
-	var available []image.ManifestSummary
+	var available []mobyImage.ManifestSummary
 	for _, m := range inspect.Manifests {
-		if m.Kind == image.ManifestKindImage && m.Available {
+		if m.Kind == mobyImage.ManifestKindImage && m.Available {
 			available = append(available, m)
 		}
 	}

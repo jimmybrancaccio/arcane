@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/moby/moby/api/types/image"
+	mobyImage "github.com/moby/moby/api/types/image"
 )
 
 type (
@@ -206,6 +206,7 @@ type (
 		Config           struct {
 			ExposedPorts map[string]struct{} `json:"exposedPorts,omitempty"`
 			Volumes      map[string]struct{} `json:"volumes,omitempty"`
+			Labels       map[string]string   `json:"labels,omitempty"`
 			WorkingDir   string              `json:"workingDir,omitempty"`
 			Env          []string            `json:"env,omitempty"`
 			Cmd          []string            `json:"cmd,omitempty"`
@@ -271,7 +272,7 @@ const (
 	HardenedImageSupportUnknown HardenedImageSupportStatus = "unknown"
 )
 
-func NewImagePruneReport(src image.PruneReport) ImagePruneReport {
+func NewImagePruneReport(src mobyImage.PruneReport) ImagePruneReport {
 	var spaceReclaimed int64
 	if src.SpaceReclaimed > uint64(math.MaxInt64) {
 		spaceReclaimed = math.MaxInt64
@@ -313,7 +314,7 @@ func (p ImagePullOptions) GetCredentials() []ContainerRegistryCredential {
 	return nil
 }
 
-func NewImageDetailSummary(src *image.InspectResponse) ImageDetailSummary {
+func NewImageDetailSummary(src *mobyImage.InspectResponse) ImageDetailSummary {
 	var out ImageDetailSummary
 	if src == nil {
 		return out
@@ -345,6 +346,7 @@ func NewImageDetailSummary(src *image.InspectResponse) ImageDetailSummary {
 				out.Config.Volumes[v] = struct{}{}
 			}
 		}
+		out.Config.Labels = src.Config.Labels
 		out.Config.WorkingDir = src.Config.WorkingDir
 		out.Config.ArgsEscaped = src.Config.ArgsEscaped //nolint:staticcheck,nolintlint // Mirror Docker inspect data; deprecated only for new image builders.
 	}

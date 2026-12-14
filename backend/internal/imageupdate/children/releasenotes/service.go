@@ -20,15 +20,15 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/v1"
-	"github.com/moby/moby/client"
+	mobyClient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
 
 	"getarcane.dev/arcane/v3/internal/common"
-	"getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/registry"
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
+	registryInternal "getarcane.dev/arcane/v3/internal/registry"
 	"getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
@@ -37,9 +37,9 @@ import (
 
 type (
 	Service struct {
-		docker        *docker.DockerClientService
+		docker        *dockerInternal.DockerClientService
 		settings      *settings.SettingsService
-		remoteConfig  func(context.Context, string, registry.ImageConfigOptions) (*v1.ConfigFile, error)
+		remoteConfig  func(context.Context, string, registryInternal.ImageConfigOptions) (*v1.ConfigFile, error)
 		httpClient    *http.Client
 		releases      *cache.Cache[string, []githubRelease]
 		taggedRelease *cache.Cache[string, githubRelease]
@@ -66,6 +66,7 @@ type (
 		labeledRepo string
 		imagePath   string
 		version     string
+		hasSource   bool
 	}
 
 	githubRepoSearch struct {
@@ -101,9 +102,9 @@ var (
 )
 
 func NewService(
-	dockerService *docker.DockerClientService,
+	dockerService *dockerInternal.DockerClientService,
 	settingsService *settings.SettingsService,
-	remoteConfig func(context.Context, string, registry.ImageConfigOptions) (*v1.ConfigFile, error),
+	remoteConfig func(context.Context, string, registryInternal.ImageConfigOptions) (*v1.ConfigFile, error),
 ) *Service {
 	return &Service{
 		docker:       dockerService,
@@ -145,14 +146,14 @@ func (s *Service) ReleaseNotes(ctx context.Context, req Request) (*types.ImageRe
 		if strings.TrimSpace(req.Version) != "" || strings.TrimSpace(req.Digest) == "" {
 			return nil
 		}
-		cfg, cfgErr := s.remoteConfig(ctx, named.Name()+"@"+strings.TrimSpace(req.Digest), registry.ImageConfigOptions{})
+		cfg, cfgErr := s.remoteConfig(ctx, named.Name()+"@"+strings.TrimSpace(req.Digest), registryInternal.ImageConfigOptions{})
 		if cfgErr != nil {
 			slog.WarnContext(ctx, "Failed to resolve remote image labels for release notes", "imageRef", imageRef, "digest", req.Digest, "error", cfgErr)
 		}
 		return kit.FromPtr(cfg).Config.Labels
 	}()
 
-	inspected, inspectErr := s.docker.Call(ctx, func(ctx context.Context, c *client.Client) (client.ImageInspectResult, error) {
+	inspected, inspectErr := s.docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
 		return c.ImageInspect(ctx, imageRef)
 	})
 	if inspectErr != nil {
@@ -161,12 +162,12 @@ func (s *Service) ReleaseNotes(ctx context.Context, req Request) (*types.ImageRe
 	localLabels := kit.FromPtr(inspected.Config).Labels
 	version := cmp.Or(
 		strings.TrimSpace(req.Version),
-		strings.TrimSpace(digestLabels[registry.OCIImageVersionLabel]),
-		kit.Ternary(strings.TrimSpace(req.Digest) == "", cmp.Or(strings.TrimSpace(localLabels[registry.OCIImageVersionLabel]), versionTag(named)), ""),
+		strings.TrimSpace(digestLabels[registryInternal.OCIImageVersionLabel]),
+		kit.Ternary(strings.TrimSpace(req.Digest) == "", cmp.Or(strings.TrimSpace(localLabels[registryInternal.OCIImageVersionLabel]), versionTag(named)), ""),
 	)
 	source := cmp.Or(sourceLabel(localLabels), sourceLabel(digestLabels))
 	if source == "" && version != "" {
-		cfg, cfgErr := s.remoteConfig(ctx, named.Name()+":"+version, registry.ImageConfigOptions{})
+		cfg, cfgErr := s.remoteConfig(ctx, named.Name()+":"+version, registryInternal.ImageConfigOptions{})
 		if cfgErr != nil {
 			slog.WarnContext(ctx, "Failed to resolve remote image labels for release notes", "imageRef", imageRef, "version", version, "error", cfgErr)
 		}
@@ -179,6 +180,7 @@ func (s *Service) ReleaseNotes(ctx context.Context, req Request) (*types.ImageRe
 		labeledRepo: kit.Ternary(isGitHub, repo, ""),
 		imagePath:   reference.Path(named),
 		version:     version,
+		hasSource:   source != "",
 	})
 	if lookupErr != nil {
 		slog.WarnContext(ctx, "Failed to fetch GitHub release notes", "imageRef", imageRef, "repo", cmp.Or(releaseRepo, repo), "error", lookupErr)
@@ -195,44 +197,56 @@ func (s *Service) ReleaseNotes(ctx context.Context, req Request) (*types.ImageRe
 			PublishedAt: release.PublishedAt,
 		}, nil
 	}
-	if !isGitHub {
+	if !isGitHub && link != "" {
 		return &types.ImageReleaseNotes{
 			ImageRef:   imageRef,
 			Version:    version,
-			Status:     kit.Ternary(link != "", statusLink, statusNoSource),
+			Status:     statusLink,
 			SourceURL:  link,
 			ReleaseURL: link,
 		}, nil
 	}
+	targetRepo := cmp.Or(repo, releaseRepo)
+	if targetRepo != "" {
+		return &types.ImageReleaseNotes{
+			ImageRef:   imageRef,
+			Version:    version,
+			Status:     kit.Ternary(lookupErr != nil, statusUnavailable, statusNotFound),
+			SourceURL:  githubURLBase + targetRepo,
+			ReleaseURL: githubURLBase + targetRepo + "/releases",
+		}, nil
+	}
 	return &types.ImageReleaseNotes{
-		ImageRef:   imageRef,
-		Version:    version,
-		Status:     kit.Ternary(lookupErr != nil, statusUnavailable, statusNotFound),
-		SourceURL:  githubURLBase + repo,
-		ReleaseURL: githubURLBase + repo + "/releases",
+		ImageRef: imageRef,
+		Version:  version,
+		Status:   kit.Ternary(lookupErr != nil, statusUnavailable, statusNoSource),
 	}, nil
 }
 
-func (s *Service) ReleaseLink(ctx context.Context, imageRef string) string {
-	inspected, err := s.docker.Call(ctx, func(ctx context.Context, c *client.Client) (client.ImageInspectResult, error) {
-		return c.ImageInspect(ctx, strings.TrimSpace(imageRef))
-	})
-	if err != nil {
-		slog.DebugContext(ctx, "Failed to inspect local image for release link", "imageRef", imageRef, "error", err)
-	}
-	source := sourceLabel(kit.FromPtr(inspected.Config).Labels)
+func ReleaseLinkFromLabels(labels map[string]string) string {
+	source := sourceLabel(labels)
 	if repo, ok := parseGitHubRepo(source); ok {
 		return githubURLBase + repo + "/releases"
 	}
 	return externalLink(source)
 }
 
+func (s *Service) ReleaseLink(ctx context.Context, imageRef string) string {
+	inspected, err := s.docker.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ImageInspectResult, error) {
+		return c.ImageInspect(ctx, strings.TrimSpace(imageRef))
+	})
+	if err != nil {
+		slog.DebugContext(ctx, "Failed to inspect local image for release link", "imageRef", imageRef, "error", err)
+	}
+	return ReleaseLinkFromLabels(kit.FromPtr(inspected.Config).Labels)
+}
+
 func (s *Service) findRelease(ctx context.Context, req findRequest) (githubRelease, string, error) {
-	if req.version == "" {
+	if req.version == "" && req.hasSource {
 		return githubRelease{}, "", nil
 	}
 	imageName := path.Base(req.imagePath)
-	if req.labeledRepo != "" {
+	if req.version != "" && req.labeledRepo != "" {
 		release, err := s.repoRelease(ctx, req.labeledRepo, req.version, imageName)
 		if err != nil || release.TagName != "" {
 			return release, req.labeledRepo, err
@@ -243,14 +257,19 @@ func (s *Service) findRelease(ctx context.Context, req findRequest) (githubRelea
 	if err != nil {
 		return githubRelease{}, "", err
 	}
-	for _, repo := range candidates {
-		if strings.EqualFold(repo, req.labeledRepo) {
-			continue
+	if req.version != "" {
+		for _, repo := range candidates {
+			if strings.EqualFold(repo, req.labeledRepo) {
+				continue
+			}
+			release, releaseErr := s.repoRelease(ctx, repo, req.version, imageName)
+			if releaseErr != nil || release.TagName != "" {
+				return release, repo, releaseErr
+			}
 		}
-		release, releaseErr := s.repoRelease(ctx, repo, req.version, imageName)
-		if releaseErr != nil || release.TagName != "" {
-			return release, repo, releaseErr
-		}
+	}
+	if req.labeledRepo == "" && len(candidates) > 0 {
+		return githubRelease{}, candidates[0], nil
 	}
 	return githubRelease{}, "", nil
 }
@@ -361,9 +380,9 @@ func (s *Service) githubGet(ctx context.Context, apiPath string, query url.Value
 
 func sourceLabel(labels map[string]string) string {
 	return cmp.Or(
-		strings.TrimSpace(labels[registry.OCIImageSourceLabel]),
-		strings.TrimSpace(labels[registry.OCIImageURLLabel]),
-		strings.TrimSpace(labels[registry.OCIImageDocumentationLabel]),
+		strings.TrimSpace(labels[registryInternal.OCIImageSourceLabel]),
+		strings.TrimSpace(labels[registryInternal.OCIImageURLLabel]),
+		strings.TrimSpace(labels[registryInternal.OCIImageDocumentationLabel]),
 	)
 }
 

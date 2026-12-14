@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/client"
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyNetwork "github.com/moby/moby/api/types/network"
+	mobyClient "github.com/moby/moby/client"
 
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/docker/compat"
 	"kit.getarcane.app/sys/cgroup"
 	"kit.getarcane.app/updater/labels"
@@ -22,15 +26,108 @@ const (
 	InternalResourceLabel = "com.getarcaneapp.internal.resource"
 	HiddenResourceLabel   = "com.getarcaneapp.arcane.hidden"
 	LabelArcaneUpgrader   = "com.getarcaneapp.arcane.upgrader"
+	UpgraderAlias         = "arcane-upgrader"
 )
 
-func FindArcaneContainerIDByLabel(ctx context.Context, dockerClient *client.Client) string {
-	filters := make(client.Filters)
-	filters = filters.Add("label", labels.LabelArcane+"=true")
+func UpgraderNetworking(networkMode mobyContainer.NetworkMode) *mobyNetwork.NetworkingConfig {
+	if networkMode == "" || !networkMode.IsUserDefined() {
+		return nil
+	}
+	return &mobyNetwork.NetworkingConfig{
+		EndpointsConfig: map[string]*mobyNetwork.EndpointSettings{
+			string(networkMode): {Aliases: []string{UpgraderAlias}},
+		},
+	}
+}
 
-	list, err := dockerClient.ContainerList(ctx, client.ContainerListOptions{All: true, Filters: filters})
+// AttachedNetworkMode clears a network mode that names none of the attached
+// endpoints (a disconnected network, "default", or a network ID), so the create
+// derives its primary network from the endpoints instead.
+func AttachedNetworkMode(mode mobyContainer.NetworkMode, endpoints map[string]*mobyNetwork.EndpointSettings) mobyContainer.NetworkMode {
+	if _, attached := endpoints[string(mode)]; attached || len(endpoints) == 0 || mode.IsHost() || mode.IsNone() || mode.IsContainer() {
+		return mode
+	}
+	return ""
+}
+
+// HelperSecurityOpt inherits the current container's SecurityOpt slice and
+// appends "label=disable" on non-privileged SELinux hosts when no label option
+// is already configured, allowing short-lived helper containers to access the
+// Docker socket.
+func HelperSecurityOpt(
+	ctx context.Context,
+	hostConfig *mobyContainer.HostConfig,
+	queryInfo func(context.Context) (mobyClient.SystemInfoResult, error),
+) []string {
+	cfg := kit.FromPtr(hostConfig)
+	securityOpt := slices.Clone(cfg.SecurityOpt)
+	// On SELinux-enforcing hosts the socket is container_var_run_t, so without a label opt helper containers exit with EACCES.
+	if cfg.Privileged || slices.ContainsFunc(securityOpt, func(opt string) bool {
+		return strings.HasPrefix(strings.TrimSpace(opt), "label")
+	}) || queryInfo == nil {
+		return securityOpt
+	}
+
+	infoResult, infoErr := queryInfo(ctx)
+	if infoErr != nil {
+		slog.DebugContext(ctx, "Failed to query daemon info for SELinux detection", "error", infoErr)
+		return securityOpt
+	}
+	if slices.Contains(infoResult.Info.SecurityOptions, "name=selinux") {
+		securityOpt = append(securityOpt, "label=disable")
+	}
+	return securityOpt
+}
+
+func RunningInContainer() bool {
+	return runningInContainer(os.Getenv, func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}, cgroup.CurrentContainerID)
+}
+
+func runningInContainer(getenv func(string) string, pathExists func(string) bool, detectID func() (string, error)) bool {
+	if inContainer, ok := kit.ParseBool(getenv("ARCANE_IN_CONTAINER")); ok && inContainer {
+		return true
+	}
+	if strings.TrimSpace(getenv("container")) != "" {
+		return true
+	}
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if pathExists(marker) {
+			return true
+		}
+	}
+	if detectID != nil {
+		if id, err := detectID(); err == nil && strings.TrimSpace(id) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func FindArcaneContainerIDByLabel(ctx context.Context, dockerClient *mobyClient.Client) string {
+	agentMode, _ := strconv.ParseBool(kit.TrimQuotes(os.Getenv("ARCANE_AGENT")))
+	return findArcaneContainerIDByLabel(ctx, dockerClient, agentMode)
+}
+
+func findArcaneContainerIDByLabel(ctx context.Context, dockerClient *mobyClient.Client, agentMode bool) string {
+	if agentMode {
+		if id := findContainerIDByLabel(ctx, dockerClient, labels.LabelArcaneAgent, labels.IsArcaneAgentContainer); id != "" {
+			return id
+		}
+		return findContainerIDByLabel(ctx, dockerClient, labels.LabelArcane, labels.IsArcaneContainer)
+	}
+	return findContainerIDByLabel(ctx, dockerClient, labels.LabelArcane, labels.IsArcaneServerContainer)
+}
+
+func findContainerIDByLabel(ctx context.Context, dockerClient *mobyClient.Client, labelKey string, match func(map[string]string) bool) string {
+	filters := make(mobyClient.Filters)
+	filters = filters.Add("label", labelKey+"=true")
+
+	list, err := dockerClient.ContainerList(ctx, mobyClient.ContainerListOptions{All: true, Filters: filters})
 	if err != nil {
-		slog.DebugContext(ctx, "find arcane container by label: list failed", "error", err)
+		slog.DebugContext(ctx, "find arcane container by label: list failed", "label", labelKey, "error", err)
 		return ""
 	}
 
@@ -39,22 +136,25 @@ func FindArcaneContainerIDByLabel(ctx context.Context, dockerClient *client.Clie
 		if v, ok := c.Labels[LabelArcaneUpgrader]; ok && strings.EqualFold(strings.TrimSpace(v), "true") {
 			continue
 		}
-		if c.State == container.StateRunning {
+		if match != nil && !match(c.Labels) {
+			continue
+		}
+		if c.State == mobyContainer.StateRunning {
 			return c.ID
 		}
 		fallbackID = cmp.Or(fallbackID, c.ID)
 	}
 
-	slog.DebugContext(ctx, "find arcane container by label", "candidates", len(list.Items), "selected", fallbackID)
+	slog.DebugContext(ctx, "find arcane container by label", "label", labelKey, "candidates", len(list.Items), "selected", fallbackID)
 	return fallbackID
 }
 
-func InspectCurrentArcaneContainer(ctx context.Context, dockerClient *client.Client) (*container.InspectResponse, error) {
+func InspectCurrentArcaneContainer(ctx context.Context, dockerClient *mobyClient.Client) (*mobyContainer.InspectResponse, error) {
 	// Behind a network_mode sidecar, hostname and cgroup resolve the sidecar, so only a labeled hit is trusted (#3544, #3693).
-	var unlabeled *container.InspectResponse
+	var unlabeled *mobyContainer.InspectResponse
 	if target, err := CurrentContainerInspectTarget(cgroup.CurrentContainerID, os.Hostname); err == nil && target != "" {
-		if inspect, inspectErr := compat.ContainerInspectWithCompatibility(ctx, dockerClient, target, client.ContainerInspectOptions{}); inspectErr == nil {
-			if inspect.Container.Config != nil && strings.EqualFold(strings.TrimSpace(inspect.Container.Config.Labels[labels.LabelArcane]), "true") {
+		if inspect, inspectErr := compat.ContainerInspectWithCompatibility(ctx, dockerClient, target, mobyClient.ContainerInspectOptions{}); inspectErr == nil {
+			if inspect.Container.Config != nil && labels.IsArcaneContainer(inspect.Container.Config.Labels) {
 				return &inspect.Container, nil
 			}
 			unlabeled = &inspect.Container
@@ -62,7 +162,7 @@ func InspectCurrentArcaneContainer(ctx context.Context, dockerClient *client.Cli
 	}
 
 	if containerID := FindArcaneContainerIDByLabel(ctx, dockerClient); containerID != "" {
-		inspect, err := compat.ContainerInspectWithCompatibility(ctx, dockerClient, containerID, client.ContainerInspectOptions{})
+		inspect, err := compat.ContainerInspectWithCompatibility(ctx, dockerClient, containerID, mobyClient.ContainerInspectOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("inspect Arcane container: %w", err)
 		}
@@ -79,7 +179,7 @@ func InspectCurrentArcaneContainer(ctx context.Context, dockerClient *client.Cli
 	return nil, errors.New("could not detect Arcane container")
 }
 
-func sharesNetworkNamespace(candidate, owner *container.InspectResponse) bool {
+func sharesNetworkNamespace(candidate, owner *mobyContainer.InspectResponse) bool {
 	if candidate.HostConfig == nil || !candidate.HostConfig.NetworkMode.IsContainer() {
 		return false
 	}

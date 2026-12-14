@@ -3,6 +3,7 @@
 
 	import LogControls from '#lib/components/logs/log-controls.svelte';
 	import LogViewer from '#lib/components/logs/log-viewer.svelte';
+	import { Input } from '#lib/components/ui/input/index.js';
 	// Dozzle reference: the compact CPU/memory monitors in the logs header were informed
 	// by amir20/dozzle's ContainerLog.vue and MultiContainerStat.vue.
 	import { UseLogPreferences } from '#lib/hooks/use-log-preferences.svelte.js';
@@ -12,7 +13,6 @@
 	import type { ContainerStats, ContainerStatsHistorySample } from '#lib/types/container.js';
 	import { calculateCPUPercent, calculateMemoryUsage } from '#lib/utils/docker.js';
 	import { bytes } from '#lib/utils/formatting.js';
-	import { refreshLogViewerStream, startLogViewerStream, stopLogViewerStream } from '#lib/utils/log-viewer.js';
 	import { tryCatch } from '#lib/utils/try-catch.js';
 
 	import ContainerLogStatMonitor from './container-log-stat-monitor.svelte';
@@ -64,11 +64,11 @@
 		const unit = onlineCpus === 1 ? m.containers_stats_cpu_unit_singular() : m.common_cpus();
 		return `${onlineCpus} ${unit}`;
 	});
-	const memoryValue = $derived(isRunning ? (bytes.format(memoryUsageBytes, { unitSeparator: ' ' }) ?? '') : m.common_na());
+	const memoryValue = $derived(isRunning ? (bytes.format(memoryUsageBytes) ?? '') : m.common_na());
 	const memoryDetail = $derived.by(() => {
 		if (!isRunning) return m.common_na();
 		if (!memoryLimitBytes) return m.common_na();
-		return bytes.format(memoryLimitBytes, { unitSeparator: ' ' }) ?? '';
+		return bytes.format(memoryLimitBytes) ?? '';
 	});
 
 	function percentFromTenths(tenths: number | undefined): number {
@@ -97,8 +97,8 @@
 
 	function toMemoryHistoryPoint(sample: ContainerStatsHistorySample): StatHistoryPoint {
 		const percent = percentFromTenths(sample.memoryTenths);
-		const usage = bytes.format(sample.memoryUsageBytes || 0, { unitSeparator: ' ' });
-		const limit = memoryLimitBytes ? bytes.format(memoryLimitBytes, { unitSeparator: ' ' }) : '';
+		const usage = bytes.format(sample.memoryUsageBytes || 0);
+		const limit = memoryLimitBytes ? bytes.format(memoryLimitBytes) : '';
 
 		return {
 			percent,
@@ -107,15 +107,15 @@
 	}
 
 	function handleStart() {
-		startLogViewerStream(viewer);
+		viewer?.startLogStream();
 	}
 
 	function handleStop() {
-		stopLogViewerStream(viewer);
+		viewer?.stopLogStream();
 	}
 
 	async function handleRefresh() {
-		await refreshLogViewerStream(viewer);
+		await viewer?.clearLogs({ hard: true, restart: true });
 	}
 
 	async function handleDownload() {
@@ -186,6 +186,9 @@
 				/>
 			</div>
 		</div>
+		<div class="shrink-0 px-1.5 pb-1.5 sm:hidden">
+			<Input type="search" placeholder={m.common_search()} bind:value={logSearchTerm} size="sm" aria-label={m.common_search()} />
+		</div>
 		<LogViewer
 			class="min-h-0 flex-1"
 			searchTerm={logSearchTerm}
@@ -197,7 +200,7 @@
 			bind:showParsedJson={preferences.showParsedJson}
 			showStreamLabels={preferences.showStreamLabels}
 			tailLines={preferences.tailLines}
-			maxLines={500}
+			maxLines={preferences.maxLines}
 			showTimestamps={preferences.showTimestamps}
 			groupAdjacentLines={true}
 			height="100%"

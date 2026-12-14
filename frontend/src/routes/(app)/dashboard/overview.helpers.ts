@@ -123,7 +123,7 @@ export function getCpuMetricLabel(stats: SystemStats | null): string {
 
 export function getCapacityLabel(used: number | undefined, total: number | undefined): string {
 	if (used === undefined || total === undefined || total <= 0) return '--';
-	return `${bytes.format(used, { unitSeparator: ' ' }) ?? '-'} / ${bytes.format(total, { unitSeparator: ' ' }) ?? '-'}`;
+	return `${bytes.format(used) ?? '-'} / ${bytes.format(total) ?? '-'}`;
 }
 
 export function getGpuMetric(stats: SystemStats | null): number | null {
@@ -319,35 +319,51 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 	const latest = new Map<string, EnvironmentEvent>();
 	const failures = new Map<string, number>();
 	const started = new Map<string, number>();
+	const deleted = new Map<string, number>();
 	for (const entry of events) {
 		const { event } = entry;
 		const at = parseInstant(event.timestamp);
 		if (!at || Temporal.Instant.compare(at, cutoff) < 0 || !event.resourceId) continue;
 		const key = `${entry.environmentId}:${event.resourceId}`;
-		if (event.type === 'container.start' || event.type === 'container.restart') {
-			started.set(key, Math.max(started.get(key) ?? 0, at.epochMilliseconds));
+		const atMs = at.epochMilliseconds;
+		if (event.type === 'container.delete') {
+			deleted.set(key, Math.max(deleted.get(key) ?? 0, atMs));
 			continue;
 		}
-		const failedExit = event.type === 'container.die' && String(event.metadata?.['exitCode'] ?? '0') !== '0';
+		if (event.type === 'container.start' || event.type === 'container.restart') {
+			started.set(key, Math.max(started.get(key) ?? 0, atMs));
+			continue;
+		}
+		const exitCode = event.metadata?.['exitCode'];
+		const failedExit =
+			event.type === 'container.die' &&
+			(typeof exitCode === 'number' || typeof exitCode === 'string') &&
+			String(exitCode) !== '0';
 		if (failedExit) failures.set(key, (failures.get(key) ?? 0) + 1);
 		if (!failedExit && event.type !== 'container.oom') continue;
 		const existing = latest.get(key);
-		if (!existing || (parseInstant(existing.event.timestamp)?.epochMilliseconds ?? 0) < at.epochMilliseconds) {
+		if (!existing || (parseInstant(existing.event.timestamp)?.epochMilliseconds ?? 0) < atMs) {
 			latest.set(key, entry);
 		}
 	}
 	const quietSince = now.subtract({ minutes: CONTAINER_RECOVERY_QUIET_MINUTES }).epochMilliseconds;
 	const failing = [...latest.entries()]
 		.filter(([key, { event }]) => {
+			const failedAt = parseInstant(event.timestamp)?.epochMilliseconds ?? 0;
+			const deletedAt = deleted.get(key);
+			if (deletedAt !== undefined && deletedAt >= failedAt) return false;
 			const startedAt = started.get(key) ?? 0;
-			if (startedAt <= (parseInstant(event.timestamp)?.epochMilliseconds ?? 0)) return true;
+			if (startedAt <= failedAt) return true;
 			return (failures.get(key) ?? 0) > 1 && startedAt > quietSince;
 		})
-		.map(([key, entry]) => ({
-			key,
-			entry,
-			name: entry.event.resourceName || String(entry.event.metadata?.['name'] ?? entry.event.resourceId)
-		}));
+		.map(([key, entry]) => {
+			const metadataName = entry.event.metadata?.['name'];
+			return {
+				key,
+				entry,
+				name: entry.event.resourceName || (typeof metadataName === 'string' ? metadataName : (entry.event.resourceId ?? ''))
+			};
+		});
 	const nameCounts = new Map<string, number>();
 	for (const { entry, name } of failing) {
 		nameCounts.set(`${entry.environmentId}:${name}`, (nameCounts.get(`${entry.environmentId}:${name}`) ?? 0) + 1);
@@ -356,7 +372,11 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 		const sharedName = (nameCounts.get(`${environmentId}:${displayName}`) ?? 0) > 1;
 		const name = sharedName ? m.name_with_short_id({ name: displayName, id: (event.resourceId ?? '').slice(0, 8) }) : displayName;
 		const oom = event.type === 'container.oom';
-		let title = m.name_exited_with_code({ name, code: String(event.metadata?.['exitCode'] ?? '') });
+		const exitCode = event.metadata?.['exitCode'];
+		let title = m.name_exited_with_code({
+			name,
+			code: typeof exitCode === 'number' || typeof exitCode === 'string' ? String(exitCode) : ''
+		});
 		if (oom) {
 			title = m.name_ran_out_of_memory({ name });
 		}

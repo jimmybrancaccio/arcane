@@ -12,7 +12,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -22,9 +21,10 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 	"kit.getarcane.app/acfs/types"
 )
@@ -132,7 +132,7 @@ func CollectFiles(ctx context.Context, root string, selection []string, opts Col
 	if len(c.files) == 0 {
 		return nil, fmt.Errorf("the selection contains no files: %w", ErrSelectionInvalid)
 	}
-	sort.Slice(c.files, func(i, j int) bool { return c.files[i].Path < c.files[j].Path })
+	slices.SortFunc(c.files, func(a, b CommitFile) int { return strings.Compare(a.Path, b.Path) })
 	return c.files, nil
 }
 
@@ -247,6 +247,46 @@ func (c *Client) CheckoutForWrite(ctx context.Context, url, branch string, auth 
 	default:
 		return nil, err
 	}
+}
+
+// Contains reports whether commit is part of the checked-out branch's history.
+func (w *WriteCheckout) Contains(ctx context.Context, commit string) (bool, error) {
+	if commit == "" || w.HeadCommit == "" {
+		return false, nil
+	}
+	if commit == w.HeadCommit {
+		return true, nil
+	}
+	target := plumbing.NewHash(commit)
+	_, err := w.repo.CommitObject(target)
+	if errors.Is(err, plumbing.ErrObjectNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to read commit %s: %w", commit, err)
+	}
+	iter, err := w.repo.Log(&git.LogOptions{From: plumbing.NewHash(w.HeadCommit)})
+	if err != nil {
+		return false, fmt.Errorf("failed to read checkout head: %w", err)
+	}
+	defer iter.Close()
+
+	// Walked by hand so a long history stops when ctx does.
+	found := false
+	err = iter.ForEach(func(c *object.Commit) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if c.Hash == target {
+			found = true
+			return storer.ErrStop
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to walk checkout history: %w", err)
+	}
+	return found, nil
 }
 
 func (c *Client) initEmptyCheckout(ctx context.Context, url, branch string) (*WriteCheckout, error) {
@@ -384,9 +424,7 @@ func (c *Client) pushBranch(ctx context.Context, checkout *WriteCheckout, commit
 	pushOptions := &git.PushOptions{
 		RemoteName: "origin",
 		RefSpecs:   []config.RefSpec{config.RefSpec(refName.String() + ":" + refName.String())},
-	}
-	if authMethod != nil {
-		pushOptions.Auth = authMethod
+		Auth:       authMethod,
 	}
 	if pushContextErr := checkout.repo.PushContext(ctx, pushOptions); pushContextErr != nil && !errors.Is(pushContextErr, git.NoErrAlreadyUpToDate) {
 		if isPushRejected(pushContextErr) {
@@ -536,7 +574,7 @@ func directoryPrefix(directory string) string {
 }
 
 func historyEntry(commit *object.Commit, files []string) HistoryEntry {
-	sort.Strings(files)
+	slices.Sort(files)
 	return HistoryEntry{
 		Hash:    commit.Hash.String(),
 		Author:  commit.Author.Name,

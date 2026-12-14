@@ -7,7 +7,7 @@ import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 import userStore from '#lib/stores/user-store.svelte.js';
 import { GLOBAL_SCOPE, SUDO_PERMISSION } from '#lib/types/role.js';
 import type { PermissionsManifest } from '#lib/types/role.js';
-import type { User } from '#lib/types/user.js';
+import type { ResourcePermissionGrant, User } from '#lib/types/user.js';
 import {
 	canReachAccessSurface,
 	getFallbackAccessSurfaces,
@@ -77,31 +77,45 @@ const PROTECTED_PREFIXES = [
 const UNAUTHENTICATED_ONLY_PREFIXES = ['/login', '/oidc/login', '/img', '/favicon.ico'];
 const AUTH_CALLBACK_PREFIXES = ['/oidc/callback', '/auth/oidc/callback'];
 
-function isUserGlobalAdmin(user: User): boolean {
-	if (typeof user.isGlobalAdmin === 'boolean') return user.isGlobalAdmin;
-	const global = user.permissionsByEnv?.[GLOBAL_SCOPE];
-	if (global?.includes(SUDO_PERMISSION)) return true;
-	return false;
-}
-
 export function userIsGlobalAdmin(user: User | null | undefined): boolean {
-	return !!user && isUserGlobalAdmin(user);
+	if (!user) return false;
+	if (typeof user.isGlobalAdmin === 'boolean') return user.isGlobalAdmin;
+	return user.permissionsByEnv?.[GLOBAL_SCOPE]?.includes(SUDO_PERMISSION) ?? false;
 }
 
-export function userHasPermission(user: User | null | undefined, permission: string, envId?: string): boolean {
+export function userHasPermission(
+	user: User | null | undefined,
+	permission: string,
+	envId?: string,
+	resource?: Pick<ResourcePermissionGrant, 'type' | 'id'>
+): boolean {
 	if (!user?.permissionsByEnv) return false;
 	const global = user.permissionsByEnv[GLOBAL_SCOPE] ?? [];
 	if (global.includes(SUDO_PERMISSION) || global.includes(permission)) return true;
-	return envId ? (user.permissionsByEnv[envId] ?? []).includes(permission) : false;
+	if (!envId) return false;
+	if ((user.permissionsByEnv[envId] ?? []).includes(permission)) return true;
+	if (!permission.endsWith(':create') && !permission.endsWith(':prune') && user.resourcePermissionsByEnv?.[envId]) {
+		return user.resourcePermissionsByEnv[envId].some(
+			(grant) =>
+				(!resource || (grant.type === resource.type && grant.id === resource.id)) && grant.permissions.includes(permission)
+		);
+	}
+	return false;
 }
 
 const matchesAny = (path: string, prefixes: string[]) =>
 	prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 
 export function userHasAnyAccess(user: User): boolean {
-	if (!user.permissionsByEnv) return false;
-	for (const perms of Object.values(user.permissionsByEnv)) {
-		if (perms.length > 0) return true;
+	if (user.permissionsByEnv) {
+		for (const perms of Object.values(user.permissionsByEnv)) {
+			if (perms.length > 0) return true;
+		}
+	}
+	if (user.resourcePermissionsByEnv) {
+		for (const grants of Object.values(user.resourcePermissionsByEnv)) {
+			if (grants.some((grant) => grant.permissions.length > 0)) return true;
+		}
 	}
 	return false;
 }
@@ -111,7 +125,7 @@ export function canReachShownAccessSurface(
 	surfaceId: string | undefined,
 	user: User
 ): boolean {
-	return [undefined, ...environmentStore.shown.map((env) => env.id)].some((id) =>
+	return [undefined, ...environmentStore.enabled.map((env) => env.id)].some((id) =>
 		canReachAccessSurface(accessManifest, surfaceId, user, id)
 	);
 }

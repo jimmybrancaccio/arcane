@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
-	"github.com/moby/moby/api/types/swarm"
-	"github.com/moby/moby/client"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 	acfstypes "kit.getarcane.app/acfs/types"
 	kitfs "kit.getarcane.app/fs"
@@ -39,8 +39,9 @@ type (
 		secrets          types.SwarmSecretHooks
 		docker           *dockerInternal.DockerClientService
 		ensureManager    func(ctx context.Context) error
-		listTasks        func(ctx context.Context, filters client.Filters, params pagination.QueryParams) ([]types.SwarmTaskSummary, pagination.Response, error)
-		paginateServices func(ctx context.Context, services []swarm.Service, params pagination.QueryParams) ([]types.SwarmServiceSummary, pagination.Response, error)
+		listTasks        func(ctx context.Context, filters mobyClient.Filters, params pagination.QueryParams) ([]types.SwarmTaskSummary, pagination.Response, error)
+		paginateServices func(ctx context.Context, services []mobySwarm.Service, params pagination.QueryParams) ([]types.SwarmServiceSummary, pagination.Response, error)
+		forceUpdate      func(ctx context.Context, serviceID string) (*types.SwarmServiceUpdateResponse, error)
 		registryAuth     func(ctx context.Context, imageRef string) (string, error)
 		settingsService  *settings.SettingsService
 	}
@@ -49,8 +50,9 @@ type (
 		Secrets          types.SwarmSecretHooks
 		DockerService    *dockerInternal.DockerClientService
 		EnsureManager    func(ctx context.Context) error
-		ListTasks        func(ctx context.Context, filters client.Filters, params pagination.QueryParams) ([]types.SwarmTaskSummary, pagination.Response, error)
-		PaginateServices func(ctx context.Context, services []swarm.Service, params pagination.QueryParams) ([]types.SwarmServiceSummary, pagination.Response, error)
+		ListTasks        func(ctx context.Context, filters mobyClient.Filters, params pagination.QueryParams) ([]types.SwarmTaskSummary, pagination.Response, error)
+		PaginateServices func(ctx context.Context, services []mobySwarm.Service, params pagination.QueryParams) ([]types.SwarmServiceSummary, pagination.Response, error)
+		ForceUpdate      func(ctx context.Context, serviceID string) (*types.SwarmServiceUpdateResponse, error)
 		RegistryAuth     func(ctx context.Context, imageRef string) (string, error)
 		SettingsService  *settings.SettingsService
 	}
@@ -92,6 +94,7 @@ func NewService(p ServiceParams) *Service {
 		ensureManager:    p.EnsureManager,
 		listTasks:        p.ListTasks,
 		paginateServices: p.PaginateServices,
+		forceUpdate:      p.ForceUpdate,
 		registryAuth:     p.RegistryAuth,
 		settingsService:  p.SettingsService,
 	}
@@ -102,16 +105,16 @@ func (s *Service) ListStacksPaginated(ctx context.Context, environmentID string,
 		return nil, pagination.Response{}, err
 	}
 
-	servicesResult, err := s.docker.Call(ctx, func(ctx context.Context, dockerClient *client.Client) (client.ServiceListResult, error) {
-		return dockerClient.ServiceList(ctx, client.ServiceListOptions{})
+	servicesResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceListResult, error) {
+		return dockerClient.ServiceList(ctx, mobyClient.ServiceListOptions{})
 	})
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("failed to list swarm services: %w", err)
 	}
 	services := servicesResult.Items
 
-	infoResult, err := s.docker.Call(ctx, func(ctx context.Context, dockerClient *client.Client) (client.SystemInfoResult, error) {
-		return dockerClient.Info(ctx, client.InfoOptions{})
+	infoResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.SystemInfoResult, error) {
+		return dockerClient.Info(ctx, mobyClient.InfoOptions{})
 	})
 	if err != nil {
 		return nil, pagination.Response{}, fmt.Errorf("failed to get Docker info: %w", err)
@@ -254,10 +257,7 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		)
 	}
 
-	workingDir := req.WorkingDir
-	if workingDir == "" || len(req.Files) > 0 {
-		workingDir = stackSourceDir
-	}
+	workingDir := cmp.Or(req.WorkingDir, stackSourceDir)
 
 	pm := projects.NewPathMapperForConfiguredDirectory(
 		ctx,
@@ -273,7 +273,7 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 	}
 	if deployStackErr := libswarm.DeployStack(ctx, dockerClient, libswarm.StackDeployOptions{
 		EnvOverride: resolved.Environment,
-		PrepareService: func(ctx context.Context, spec swarm.ServiceSpec) (swarm.ServiceSpec, error) {
+		PrepareService: func(ctx context.Context, spec mobySwarm.ServiceSpec) (mobySwarm.ServiceSpec, error) {
 			return s.secrets.Prepare(ctx, spec, resolved)
 		},
 		Name:                 stackName,
@@ -286,6 +286,7 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		ResolveImage:         req.ResolveImage,
 		WorkingDir:           workingDir,
 		PathMapper:           pm,
+		ProjectsDirectory:    s.projectsDirectory(ctx),
 	}); deployStackErr != nil {
 		return nil, classifySwarmStackError(deployStackErr)
 	}
@@ -416,6 +417,16 @@ func readStackEnvContent(ctx context.Context, stackSourceDir string) (string, er
 		return "", fmt.Errorf("failed to read swarm stack env source: %w", err)
 	}
 	return string(envBytes), nil
+}
+
+// projectsDirectory holds the global variables a stack loads, as projects do.
+func (s *Service) projectsDirectory(ctx context.Context) string {
+	dir, err := projects.GetProjectsDirectory(ctx, s.settingsService.GetStringSetting(ctx, "projectsDirectory"))
+	if err != nil {
+		slog.WarnContext(ctx, "failed to locate global variables for swarm stack", "error", err)
+		return ""
+	}
+	return dir
 }
 
 func (s *Service) UpdateStackSource(ctx context.Context, environmentID, stackName string, change StackSourceUpdate) (*types.SwarmStackSource, error) {
@@ -625,6 +636,28 @@ func (s *Service) DownStack(ctx context.Context, environmentID, stackName string
 	return s.removeStackRuntime(ctx, environmentID, stackName, true)
 }
 
+// ForceUpdateStack restarts every service of the stack on the newest image for its tag.
+func (s *Service) ForceUpdateStack(ctx context.Context, stackName string) error {
+	if err := s.ensureManager(ctx); err != nil {
+		return err
+	}
+
+	services, err := s.listStackServicesRaw(ctx, stackName)
+	if err != nil {
+		return err
+	}
+	if len(services) == 0 {
+		return common.Classify(common.ErrValidation, fmt.Errorf("swarm stack %s is not running", strings.TrimSpace(stackName)))
+	}
+
+	for _, service := range services {
+		if _, err = s.forceUpdate(ctx, service.ID); err != nil {
+			return fmt.Errorf("failed to force update swarm service %s: %w", service.Spec.Name, err)
+		}
+	}
+	return nil
+}
+
 func (s *Service) removeStackRuntime(ctx context.Context, environmentID, stackName string, requireServices bool) error {
 	if err := s.ensureManager(ctx); err != nil {
 		return err
@@ -662,18 +695,18 @@ func (s *Service) removeStackRuntime(ctx context.Context, environmentID, stackNa
 	return nil
 }
 
-func (s *Service) removeStackServices(ctx context.Context, stackName string, services []swarm.Service) error {
+func (s *Service) removeStackServices(ctx context.Context, stackName string, services []mobySwarm.Service) error {
 	serviceIDs := make(map[string]struct{}, len(services))
 	for _, service := range services {
 		serviceIDs[service.ID] = struct{}{}
-		if _, err := s.docker.Call(ctx, func(ctx context.Context, dockerClient *client.Client) (client.ServiceRemoveResult, error) {
-			return dockerClient.ServiceRemove(ctx, service.ID, client.ServiceRemoveOptions{})
+		if _, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceRemoveResult, error) {
+			return dockerClient.ServiceRemove(ctx, service.ID, mobyClient.ServiceRemoveOptions{})
 		}); err != nil && !errdefs.IsNotFound(err) {
 			return fmt.Errorf("failed to remove swarm service %s: %w", service.Spec.Name, err)
 		}
 	}
 
-	if err := s.waitForRemovedServiceTasks(ctx, stackName, serviceIDs, 30*time.Second); err != nil {
+	if err := s.waitForRemovedServiceTasks(ctx, stackName, serviceIDs, s.docker.CallTimeout(dockerInternal.TimeoutSwarm)); err != nil {
 		return err
 	}
 
@@ -715,7 +748,7 @@ func (s *Service) ListStackTasksPaginated(ctx context.Context, environmentID, st
 		return []types.SwarmTaskSummary{}, pagination.BuildResponse(0, 0, params), nil
 	}
 
-	filters := make(client.Filters)
+	filters := make(mobyClient.Filters)
 	for _, service := range services {
 		filters.Add("service", service.ID)
 	}
@@ -744,12 +777,13 @@ func (s *Service) RenderStackConfig(ctx context.Context, environmentID string, r
 	)
 
 	result, err := libswarm.RenderStackConfig(ctx, libswarm.StackRenderOptions{
-		Name:            req.Name,
-		ComposeContent:  req.ComposeContent,
-		OverrideContent: req.OverrideContent,
-		EnvContent:      req.EnvContent,
-		WorkingDir:      stackSourceDir,
-		PathMapper:      pm,
+		Name:              req.Name,
+		ComposeContent:    req.ComposeContent,
+		OverrideContent:   req.OverrideContent,
+		EnvContent:        req.EnvContent,
+		WorkingDir:        stackSourceDir,
+		PathMapper:        pm,
+		ProjectsDirectory: s.projectsDirectory(ctx),
 	})
 	if err != nil {
 		return nil, classifySwarmStackError(err)
@@ -766,15 +800,15 @@ func (s *Service) RenderStackConfig(ctx context.Context, environmentID string, r
 	}, nil
 }
 
-func (s *Service) listStackServicesRaw(ctx context.Context, stackName string) ([]swarm.Service, error) {
+func (s *Service) listStackServicesRaw(ctx context.Context, stackName string) ([]mobySwarm.Service, error) {
 	stackName = strings.TrimSpace(stackName)
 	if stackName == "" {
 		return nil, errors.New("stack name is required")
 	}
 
-	stackFilter := make(client.Filters).Add("label", fmt.Sprintf("%s=%s", types.SwarmStackNamespaceLabel, stackName))
-	servicesResult, err := s.docker.Call(ctx, func(ctx context.Context, dockerClient *client.Client) (client.ServiceListResult, error) {
-		return dockerClient.ServiceList(ctx, client.ServiceListOptions{
+	stackFilter := make(mobyClient.Filters).Add("label", fmt.Sprintf("%s=%s", types.SwarmStackNamespaceLabel, stackName))
+	servicesResult, err := s.docker.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.ServiceListResult, error) {
+		return dockerClient.ServiceList(ctx, mobyClient.ServiceListOptions{
 			Filters: stackFilter,
 			Status:  true,
 		})
@@ -798,27 +832,27 @@ func (s *Service) waitForRemovedServiceTasks(ctx context.Context, stackName stri
 	defer ticker.Stop()
 
 	// Docker rejects a service filter naming a removed service, so filter by stack label.
-	taskFilters := make(client.Filters).Add("label", fmt.Sprintf("%s=%s", types.SwarmStackNamespaceLabel, stackName))
+	taskFilters := make(mobyClient.Filters).Add("label", fmt.Sprintf("%s=%s", types.SwarmStackNamespaceLabel, stackName))
 
 	for {
-		tasksResult, err := s.docker.Call(waitCtx, func(ctx context.Context, dockerClient *client.Client) (client.TaskListResult, error) {
-			return dockerClient.TaskList(ctx, client.TaskListOptions{Filters: taskFilters})
+		tasksResult, err := s.docker.Call(waitCtx, dockerInternal.TimeoutSwarm, func(ctx context.Context, dockerClient *mobyClient.Client) (mobyClient.TaskListResult, error) {
+			return dockerClient.TaskList(ctx, mobyClient.TaskListOptions{Filters: taskFilters})
 		})
 		if err != nil {
 			return fmt.Errorf("failed to list tasks while waiting for stack removal: %w", err)
 		}
 
-		hasActiveTasks := slices.ContainsFunc(tasksResult.Items, func(task swarm.Task) bool {
+		hasActiveTasks := slices.ContainsFunc(tasksResult.Items, func(task mobySwarm.Task) bool {
 			if _, removed := serviceIDs[task.ServiceID]; !removed {
 				return false
 			}
-			return !slices.Contains([]swarm.TaskState{
-				swarm.TaskStateComplete,
-				swarm.TaskStateShutdown,
-				swarm.TaskStateFailed,
-				swarm.TaskStateRejected,
-				swarm.TaskStateRemove,
-				swarm.TaskStateOrphaned,
+			return !slices.Contains([]mobySwarm.TaskState{
+				mobySwarm.TaskStateComplete,
+				mobySwarm.TaskStateShutdown,
+				mobySwarm.TaskStateFailed,
+				mobySwarm.TaskStateRejected,
+				mobySwarm.TaskStateRemove,
+				mobySwarm.TaskStateOrphaned,
 			}, task.Status.State)
 		})
 		if !hasActiveTasks {

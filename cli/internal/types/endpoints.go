@@ -168,6 +168,10 @@ func UploadSession(envID, kind, uploadID string) string {
 	return pathf("/api/agents/%s/uploads/%s/%s", envID, kind, uploadID)
 }
 
+func UploadSessionDownload(envID, kind, uploadID string) string {
+	return pathf("/api/agents/%s/uploads/%s/%s/download", envID, kind, uploadID)
+}
+
 func UploadSessionChunk(envID, kind, uploadID string, index int) string {
 	return pathf("/api/agents/%s/uploads/%s/%s/chunks/%d", envID, kind, uploadID, index)
 }
@@ -296,6 +300,10 @@ func ProjectDeploy(envID, projectID, action string) string {
 	return pathf("/api/agents/%s/projects/%s/deploy", envID, projectID) + "?" + url.Values{"action": {action}}.Encode()
 }
 
+func ProjectRuntime(envID, projectID string) string {
+	return pathf("/api/agents/%s/projects/%s/runtime", envID, projectID)
+}
+
 func ProjectBuild(envID, projectID string) string {
 	return pathf("/api/agents/%s/projects/%s/build", envID, projectID)
 }
@@ -310,6 +318,14 @@ func ProjectTransfer(envID, projectID string) string {
 
 func ProjectTransferPreflight(envID, projectID string) string {
 	return pathf("/api/agents/%s/projects/%s/transfer/preflight", envID, projectID)
+}
+
+func ProjectExport(envID, projectID string) string {
+	return pathf("/api/agents/%s/projects/%s/export", envID, projectID)
+}
+
+func ProjectImport(envID string) string {
+	return pathf("/api/agents/%s/projects/import", envID)
 }
 
 func ProjectWorkspace(envID, projectID string) string {
@@ -353,6 +369,10 @@ func SystemUpgradeJobCurrent(envID string) string {
 func UpdaterStatus(envID string) string { return pathf("/api/agents/%s/updater/status", envID) }
 
 func UpdaterRun(envID string) string { return pathf("/api/agents/%s/updater/run", envID) }
+
+func UpdaterProjectCheck(envID, projectID string) string {
+	return pathf("/api/agents/%s/updater/projects/%s/check", envID, projectID)
+}
 
 func UpdaterHistory(envID string) string {
 	return pathf("/api/agents/%s/updater/history", envID)
@@ -480,20 +500,12 @@ func ImageVulnerabilitiesScan(envID, imageID string) string {
 	return pathf("/api/agents/%s/images/%s/vulnerabilities/scan", envID, imageID)
 }
 
-func ImageVulnerabilities(envID, imageID string) string {
-	return pathf("/api/agents/%s/images/%s/vulnerabilities", envID, imageID)
-}
-
 func ImageVulnerabilitiesSummary(envID, imageID string) string {
 	return pathf("/api/agents/%s/images/%s/vulnerabilities/summary", envID, imageID)
 }
 
 func ImageVulnerabilitiesList(envID, imageID string) string {
 	return pathf("/api/agents/%s/images/%s/vulnerabilities/list", envID, imageID)
-}
-
-func ImagesVulnerabilitiesSummaries(envID string) string {
-	return pathf("/api/agents/%s/images/vulnerabilities/summaries", envID)
 }
 
 func VulnerabilitiesScannerStatus(envID string) string {

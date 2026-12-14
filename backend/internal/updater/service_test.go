@@ -18,18 +18,19 @@ import (
 	"testing"
 	"time"
 
-	composetypes "github.com/compose-spec/compose-go/v2/types"
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
+	"github.com/italypaleale/francis/builtin/workflow"
 	"github.com/libtnb/sqlite"
-	"github.com/moby/moby/api/pkg/authconfig"
-	"github.com/moby/moby/api/types/container"
-	dockertypesimage "github.com/moby/moby/api/types/image"
-	dockerregistry "github.com/moby/moby/api/types/registry"
-	"github.com/moby/moby/client"
+	mobyAuthConfig "github.com/moby/moby/api/pkg/authconfig"
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyImage "github.com/moby/moby/api/types/image"
+	mobyRegistry "github.com/moby/moby/api/types/registry"
+	mobyClient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/sys/crypto"
 	"kit.getarcane.app/updater"
 	"kit.getarcane.app/updater/labels"
@@ -38,18 +39,21 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/apns"
+	"getarcane.dev/arcane/v3/internal/build"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/docker"
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/arcane/v3/internal/event"
+	"getarcane.dev/arcane/v3/internal/gitrepo"
 	"getarcane.dev/arcane/v3/internal/image"
 	"getarcane.dev/arcane/v3/internal/imageupdate"
 	"getarcane.dev/arcane/v3/internal/kv"
 	"getarcane.dev/arcane/v3/internal/notification"
 	"getarcane.dev/arcane/v3/internal/project"
-	"getarcane.dev/arcane/v3/internal/registry"
+	registryInternal "getarcane.dev/arcane/v3/internal/registry"
+	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow/flowtest"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
@@ -112,19 +116,23 @@ type (
 		removed []string
 		mu      sync.Mutex
 	}
+
+	fakeSkippedWorkflowTask struct {
+		workflow.Task
+	}
 )
 
-func newUnreachableDockerService(t *testing.T) *docker.DockerClientService {
+func newUnreachableDockerService(t *testing.T) *dockerInternal.DockerClientService {
 	t.Helper()
 
-	return newSettingsDockerService(t, func() *client.Client {
-		cli, _ := client.New(client.WithHost("tcp://127.0.0.1:1"), client.WithAPIVersion("1.41"))
+	return newSettingsDockerService(t, func() *mobyClient.Client {
+		cli, _ := mobyClient.New(mobyClient.WithHost("tcp://127.0.0.1:1"), mobyClient.WithAPIVersion("1.41"))
 		return cli
 	}())
 }
 
-func (f fakeDockerClientProvider) DockerClient(context.Context) (*client.Client, error) {
-	cli, _ := f.client.(*client.Client)
+func (f fakeDockerClientProvider) DockerClient(context.Context) (*mobyClient.Client, error) {
+	cli, _ := f.client.(*mobyClient.Client)
 	if cli == nil {
 		return nil, errors.New("docker client unavailable")
 	}
@@ -179,10 +187,10 @@ func (f *fakeProjectUpdater) UpdateServiceImages(_ context.Context, projectID st
 
 func newUpdaterApplyPendingDockerServer(
 	t *testing.T,
-	containers []container.Summary,
-	verificationByService map[string][]container.Summary,
-	inspectByID map[string]container.InspectResponse,
-	imageInspectByRef map[string]dockertypesimage.InspectResponse,
+	containers []mobyContainer.Summary,
+	verificationByService map[string][]mobyContainer.Summary,
+	inspectByID map[string]mobyContainer.InspectResponse,
+	imageInspectByRef map[string]mobyImage.InspectResponse,
 ) *httptest.Server {
 	t.Helper()
 
@@ -199,7 +207,7 @@ func newUpdaterApplyPendingDockerServer(
 			})
 		case strings.HasSuffix(r.URL.Path, "/images/json"):
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.MarshalWrite(w, []dockertypesimage.Summary{})
+			_ = json.MarshalWrite(w, []mobyImage.Summary{})
 		case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
 			encodedRef := strings.TrimSuffix(r.URL.Path[strings.LastIndex(r.URL.Path, "/images/")+len("/images/"):], "/json")
 			imageRef, err := url.PathUnescape(encodedRef)
@@ -502,7 +510,7 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 
 	t.Run("delegates to Arcane image puller", func(t *testing.T) {
 		db := setupProjectTestDB(t)
-		require.NoError(t, db.AutoMigrate(&registry.ContainerRegistry{}, &kv.KVEntry{}))
+		require.NoError(t, db.AutoMigrate(&registryInternal.ContainerRegistry{}, &kv.KVEntry{}))
 		settingsService, err := settings.NewSettingsService(settings.SettingsServiceParams{
 			Ctx:    ctx,
 			DB:     db,
@@ -516,9 +524,9 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 		imageSvc := image.NewImageService(image.ImageServiceParams{
 			DB:            db,
 			DockerService: dockerSvc,
-			RegistryService: registry.NewContainerRegistryService(registry.ContainerRegistryServiceParams{
+			RegistryService: registryInternal.NewContainerRegistryService(registryInternal.ContainerRegistryServiceParams{
 				DB: db,
-				DockerClient: func(ctx context.Context) (registry.RegistryDaemonClient, error) {
+				DockerClient: func(ctx context.Context) (registryInternal.RegistryDaemonClient, error) {
 					return dockerSvc.GetClient(ctx)
 				},
 				KVService:       kv.NewKVService(db),
@@ -537,9 +545,6 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 			DB:            db,
 			DockerService: newUnreachableDockerService(t),
 		})
-		projectSvc.RegistryCredentialsProvider = environment.NewEnvironmentService(environment.EnvironmentServiceParams{
-			DB: db,
-		}).GetEnabledRegistryCredentials
 		svc, svcErr := NewUpdaterService(UpdaterServiceParams{
 			DB:              db,
 			EventService:    event.NewEventService(db, &config.Config{}, nil),
@@ -548,6 +553,7 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 			DockerService:   dockerSvc,
 			ProjectService:  projectSvc,
 			ImageService:    imageSvc,
+			BuildService:    newTestBuildService(t, db, dockerSvc, settingsService),
 		})
 		require.NoError(t, svcErr)
 		var progress bytes.Buffer
@@ -560,7 +566,7 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 
 	t.Run("passes database registry credentials to Arcane image puller", func(t *testing.T) {
 		db := setupProjectTestDB(t)
-		require.NoError(t, db.AutoMigrate(&registry.ContainerRegistry{}, &kv.KVEntry{}))
+		require.NoError(t, db.AutoMigrate(&registryInternal.ContainerRegistry{}, &kv.KVEntry{}))
 		crypto.InitEncryption(crypto.Config{
 			Environment:   string(config.AppEnvironmentTest),
 			EncryptionKey: "test-encryption-key-for-testing-32bytes-min",
@@ -583,7 +589,7 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(ctx))) })
 		dockerSvc := newSettingsDockerService(t, newTestDockerClient(t, server))
-		registrySvc := registry.NewContainerRegistryService(registry.ContainerRegistryServiceParams{
+		registrySvc := registryInternal.NewContainerRegistryService(registryInternal.ContainerRegistryServiceParams{
 			DB:        db,
 			KVService: kv.NewKVService(db),
 		})
@@ -600,14 +606,10 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 			EventService:    event.NewEventService(db, &config.Config{}, nil),
 			SettingsService: settingsService,
 		})
-		envSvc := environment.NewEnvironmentService(environment.EnvironmentServiceParams{
-			DB: db,
-		})
 		projectSvc := project.NewProjectService(project.ProjectServiceParams{
 			DB:            db,
 			DockerService: newUnreachableDockerService(t),
 		})
-		projectSvc.RegistryCredentialsProvider = envSvc.GetEnabledRegistryCredentials
 		svc, svcErr := NewUpdaterService(UpdaterServiceParams{
 			DB:              db,
 			EventService:    event.NewEventService(db, &config.Config{}, nil),
@@ -616,6 +618,7 @@ func TestUpdaterService_PullImageAdapter(t *testing.T) {
 			DockerService:   dockerSvc,
 			ProjectService:  projectSvc,
 			ImageService:    imageSvc,
+			BuildService:    newTestBuildService(t, db, dockerSvc, settingsService),
 		})
 		require.NoError(t, svcErr)
 		var progress bytes.Buffer
@@ -693,12 +696,12 @@ func TestUpdaterService_PendingImageUpdatesAdapter(t *testing.T) {
 	assert.Equal(t, &lastError, records[0].LastError)
 }
 
-func newEmptyContainerListDockerService(t *testing.T) *docker.DockerClientService {
+func newEmptyContainerListDockerService(t *testing.T) *dockerInternal.DockerClientService {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/containers/json") {
-			if !assert.NoError(t, json.MarshalWrite(w, []container.Summary{})) {
+			if !assert.NoError(t, json.MarshalWrite(w, []mobyContainer.Summary{})) {
 				return
 			}
 			return
@@ -894,8 +897,17 @@ func TestUpdaterService_RecordUpdateRunAppendsActivityMessage(t *testing.T) {
 	db := setupProjectTestDB(t)
 	require.NoError(t, db.AutoMigrate(&AutoUpdateRecord{}, &activity.Activity{}, &activity.ActivityMessage{}))
 	activityService := activity.NewActivityService(db, nil)
+	settingsService, settingsErr := settings.NewSettingsService(settings.SettingsServiceParams{
+		Ctx:    ctx,
+		DB:     db,
+		Config: &config.Config{},
+		Env:    settings.Env{},
+	})
+	require.NoError(t, settingsErr)
+	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(ctx))) })
 	svc, svcErr := NewUpdaterService(UpdaterServiceParams{
 		DB:              db,
+		SettingsService: settingsService,
 		EventService:    event.NewEventService(db, &config.Config{}, nil),
 		ActivityService: activityService,
 	})
@@ -1183,7 +1195,7 @@ func TestUpdaterService_ApplyPending_ProjectFailureDoesNotBlockOtherProjects(t *
 		labels.LabelUpdateStrategy:   "auto",
 	}
 
-	containers := []container.Summary{
+	containers := []mobyContainer.Summary{
 		{
 			ID:      "container-fail",
 			Names:   []string{"/proj-fail-app-1"},
@@ -1202,7 +1214,7 @@ func TestUpdaterService_ApplyPending_ProjectFailureDoesNotBlockOtherProjects(t *
 		},
 	}
 
-	verificationByService := map[string][]container.Summary{
+	verificationByService := map[string][]mobyContainer.Summary{
 		"proj-success/app": {
 			{
 				ID:      "container-success-new",
@@ -1215,20 +1227,20 @@ func TestUpdaterService_ApplyPending_ProjectFailureDoesNotBlockOtherProjects(t *
 		},
 	}
 
-	inspectByID := map[string]container.InspectResponse{
+	inspectByID := map[string]mobyContainer.InspectResponse{
 		"container-success-new": {
 			ID:    "container-success-new",
 			Image: newImageIDUpdated,
-			Config: &container.Config{
+			Config: &mobyContainer.Config{
 				Image:  newRefUpdated,
 				Labels: updatedLabels,
 			},
-			State: &container.State{Running: true},
+			State: &mobyContainer.State{Running: true},
 		},
 		"container-fail": {
 			ID:    "container-fail",
 			Image: oldImageIDFailed,
-			Config: &container.Config{
+			Config: &mobyContainer.Config{
 				Image:  oldRefFailed,
 				Labels: failedLabels,
 			},
@@ -1236,14 +1248,14 @@ func TestUpdaterService_ApplyPending_ProjectFailureDoesNotBlockOtherProjects(t *
 		"container-success": {
 			ID:    "container-success",
 			Image: oldImageIDUpdated,
-			Config: &container.Config{
+			Config: &mobyContainer.Config{
 				Image:  oldRefUpdated,
 				Labels: updatedLabels,
 			},
 		},
 	}
 
-	imageInspectByRef := map[string]dockertypesimage.InspectResponse{
+	imageInspectByRef := map[string]mobyImage.InspectResponse{
 		newRefFailed: {
 			ID:       newImageIDFailed,
 			RepoTags: []string{newRefFailed},
@@ -1366,7 +1378,7 @@ func TestUpdaterService_ApplyPending_RoutesLegacyArcaneServerThroughSelfUpgrade(
 		labels.LabelUpdateStrategy:     "auto",
 	}
 
-	containers := []container.Summary{
+	containers := []mobyContainer.Summary{
 		{
 			ID:      "arcane-container",
 			Names:   []string{"/arcane"},
@@ -1376,7 +1388,7 @@ func TestUpdaterService_ApplyPending_RoutesLegacyArcaneServerThroughSelfUpgrade(
 			State:   "running",
 		},
 	}
-	verificationByService := map[string][]container.Summary{
+	verificationByService := map[string][]mobyContainer.Summary{
 		"arcane/server": {
 			{
 				ID:      "arcane-container-new",
@@ -1388,18 +1400,18 @@ func TestUpdaterService_ApplyPending_RoutesLegacyArcaneServerThroughSelfUpgrade(
 			},
 		},
 	}
-	inspectByID := map[string]container.InspectResponse{
+	inspectByID := map[string]mobyContainer.InspectResponse{
 		"arcane-container": {
 			ID:    "arcane-container",
 			Name:  "/arcane",
 			Image: oldImageID,
-			Config: &container.Config{
+			Config: &mobyContainer.Config{
 				Image:  oldRef,
 				Labels: arcaneLabels,
 			},
 		},
 	}
-	imageInspectByRef := map[string]dockertypesimage.InspectResponse{
+	imageInspectByRef := map[string]mobyImage.InspectResponse{
 		newRef: {
 			ID:       newImageID,
 			RepoTags: []string{newRef},
@@ -1505,32 +1517,32 @@ func createTestPullRegistry(t *testing.T, db *database.DB, localUrl, username, t
 	encryptedToken, err := crypto.Encrypt(token)
 	require.NoError(t, err)
 
-	reg := &registry.ContainerRegistry{
+	reg := &registryInternal.ContainerRegistry{
 		URL:          localUrl,
 		Username:     username,
 		Token:        encryptedToken,
 		Enabled:      true,
-		RegistryType: registry.RegistryTypeGeneric,
+		RegistryType: registryInternal.RegistryTypeGeneric,
 	}
 	require.NoError(t, db.WithContext(t.Context()).Create(reg).Error)
 }
 
-func decodeRegistryAuth(t *testing.T, encoded string) dockerregistry.AuthConfig {
+func decodeRegistryAuth(t *testing.T, encoded string) mobyRegistry.AuthConfig {
 	t.Helper()
 
-	cfg, err := authconfig.Decode(encoded)
+	cfg, err := mobyAuthConfig.Decode(encoded)
 	require.NoError(t, err)
 	return *cfg
 }
 
-func newTestDockerClient(t *testing.T, server *httptest.Server) *client.Client {
+func newTestDockerClient(t *testing.T, server *httptest.Server) *mobyClient.Client {
 	t.Helper()
 
 	httpClient := server.Client()
-	cli, err := client.New(
-		client.WithHost(server.URL),
-		client.WithAPIVersion("1.41"),
-		client.WithHTTPClient(httpClient),
+	cli, err := mobyClient.New(
+		mobyClient.WithHost(server.URL),
+		mobyClient.WithAPIVersion("1.41"),
+		mobyClient.WithHTTPClient(httpClient),
 	)
 	require.NoError(t, err)
 
@@ -1541,7 +1553,7 @@ func newTestDockerClient(t *testing.T, server *httptest.Server) *client.Client {
 	return cli
 }
 
-func newImagePullServerWithObserver(t *testing.T, inspectByRef map[string]dockertypesimage.InspectResponse, onPull func(fullRef, authHeader string)) *httptest.Server {
+func newImagePullServerWithObserver(t *testing.T, inspectByRef map[string]mobyImage.InspectResponse, onPull func(fullRef, authHeader string)) *httptest.Server {
 	t.Helper()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1637,34 +1649,34 @@ func TestUpdaterService_ScopedPendingRecordsIsolation(t *testing.T) {
 		},
 	}
 	require.NoError(t, db.Create(&stored).Error)
-	containers := []container.Summary{
+	containers := []mobyContainer.Summary{
 		{
 			ID:      "tag-a",
 			Image:   imageRef,
 			ImageID: "shared-image",
 			Labels:  map[string]string{labels.LabelUpdateStrategy: "tag"},
-			State:   container.StateRunning,
+			State:   mobyContainer.StateRunning,
 		},
 		{
 			ID:      "tag-b",
 			Image:   imageRef,
 			ImageID: "shared-image",
 			Labels:  map[string]string{labels.LabelUpdateStrategy: "tag"},
-			State:   container.StateRunning,
+			State:   mobyContainer.StateRunning,
 		},
 		{
 			ID:      "digest-a",
 			Image:   imageRef,
 			ImageID: "shared-image",
 			Labels:  map[string]string{labels.LabelUpdateStrategy: "digest"},
-			State:   container.StateRunning,
+			State:   mobyContainer.StateRunning,
 		},
 		{
 			ID:      "digest-b",
 			Image:   imageRef,
 			ImageID: "shared-image",
 			Labels:  map[string]string{labels.LabelUpdateStrategy: "digest"},
-			State:   container.StateRunning,
+			State:   mobyContainer.StateRunning,
 		},
 	}
 	server := newUpdaterApplyPendingDockerServer(t, containers, nil, nil, nil)
@@ -1736,30 +1748,30 @@ func TestUpdaterService_SharedDigestRecordClearing(t *testing.T) {
 				UpdateType: imageupdate.UpdateTypeDigest,
 			}
 			require.NoError(t, db.Create(&record).Error)
-			containers := []container.Summary{
+			containers := []mobyContainer.Summary{
 				{
 					ID:      "updated",
 					Image:   imageRef,
 					ImageID: "new-image",
 					Labels:  map[string]string{labels.LabelUpdateStrategy: "digest"},
-					State:   container.StateRunning,
+					State:   mobyContainer.StateRunning,
 				},
 				{
 					ID:      "remaining",
 					Image:   imageRef,
 					ImageID: tt.remainingImage,
 					Labels:  map[string]string{labels.LabelUpdateStrategy: "digest"},
-					State:   container.StateRunning,
+					State:   mobyContainer.StateRunning,
 				},
 				{
 					ID:      "separate-tag-policy",
 					Image:   imageRef,
 					ImageID: "old-image",
 					Labels:  map[string]string{labels.LabelUpdateStrategy: "tag"},
-					State:   container.StateRunning,
+					State:   mobyContainer.StateRunning,
 				},
 			}
-			server := newUpdaterApplyPendingDockerServer(t, containers, nil, nil, map[string]dockertypesimage.InspectResponse{imageRef: {ID: "new-image"}})
+			server := newUpdaterApplyPendingDockerServer(t, containers, nil, nil, map[string]mobyImage.InspectResponse{imageRef: {ID: "new-image"}})
 			dockerSvc := newSettingsDockerService(t, newTestDockerClient(t, server))
 			svc, err := NewUpdaterService(UpdaterServiceParams{
 				DB:              db,
@@ -1798,7 +1810,7 @@ func TestUpdaterProjectChecksWithoutContainers(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		digest := "sha256:" + strings.Repeat("a", 64)
-		if !assert.NoError(t, json.MarshalWrite(w, dockertypesimage.InspectResponse{ID: digest, RepoDigests: []string{"alpine@" + digest}})) {
+		if !assert.NoError(t, json.MarshalWrite(w, mobyImage.InspectResponse{ID: digest, RepoDigests: []string{"alpine@" + digest}})) {
 			return
 		}
 	}))
@@ -1811,7 +1823,7 @@ func TestUpdaterProjectChecksWithoutContainers(t *testing.T) {
 		ImagePuller:            puller,
 	})
 	require.NoError(t, err)
-	service := &UpdaterService{engine: engine}
+	service := &UpdaterService{engine: engine, deps: updaterDependencies{Docker: newSettingsDockerService(t, newTestDockerClient(t, server))}}
 	for _, metadata := range []bool{false, true} {
 		for _, tt := range []struct {
 			name, constraint, target string
@@ -1835,7 +1847,7 @@ func TestUpdaterProjectChecksWithoutContainers(t *testing.T) {
 				target:     "3.20.0",
 			},
 		} {
-			localConfig := composetypes.ServiceConfig{
+			localConfig := composeTypes.ServiceConfig{
 				Name:   tt.name,
 				Image:  "alpine:3.20.0",
 				Labels: map[string]string{labels.LabelUpdateConstraint: tt.constraint},
@@ -1850,7 +1862,7 @@ func TestUpdaterProjectChecksWithoutContainers(t *testing.T) {
 				require.NoError(t, loadErr)
 				localConfig = model.Services[tt.name]
 			}
-			record := service.checkProjectService(t.Context(), "project", localConfig)
+			record := service.checkProjectService(t.Context(), "project", localConfig, nil, nil)
 			require.Nil(t, record.LastError)
 			require.Equal(t, tt.available, record.HasUpdate)
 			require.Equal(t, tt.target, *record.LatestVersion)
@@ -1872,7 +1884,7 @@ func TestSingleUpdatePersistsSuccessfulActivity(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/containers/json"):
-			if !assert.NoError(t, json.MarshalWrite(w, []container.Summary{{
+			if !assert.NoError(t, json.MarshalWrite(w, []mobyContainer.Summary{{
 				ID:    "app",
 				Names: []string{"/app"},
 				Image: immutableRef,
@@ -1881,12 +1893,12 @@ func TestSingleUpdatePersistsSuccessfulActivity(t *testing.T) {
 				return
 			}
 		case strings.HasSuffix(r.URL.Path, "/containers/app/json"):
-			inspect := container.InspectResponse{
+			inspect := mobyContainer.InspectResponse{
 				ID:     "app",
 				Name:   "/app",
 				Image:  "sha256:baseline",
-				Config: &container.Config{Image: immutableRef},
-				State:  &container.State{StartedAt: "baseline", Running: true},
+				Config: &mobyContainer.Config{Image: immutableRef},
+				State:  &mobyContainer.State{StartedAt: "baseline", Running: true},
 			}
 			if !assert.NoError(t, json.MarshalWrite(w, inspect)) {
 				return
@@ -1996,14 +2008,21 @@ func TestUpdaterService_AutoUpdateDeferral(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	require.NoError(t, settingsService.UpdateSetting(ctx, "autoUpdateExcludedContainers", "listed"))
+
 	deferred, err := svc.autoUpdateDeferral(ctx, now)
+	require.NoError(t, err)
+	require.NoError(t, settingsService.UpdateSetting(ctx, "autoUpdateMode", settings.ContainerModeInclude))
+	deferredInclude, err := svc.autoUpdateDeferral(ctx, now)
 	require.NoError(t, err)
 
 	tests := []struct {
-		labels map[string]string
-		name   string
-		id     string
-		want   bool
+		labels  map[string]string
+		name    string
+		id      string
+		names   []string
+		include bool
+		want    bool
 	}{
 		{name: "younger than the environment delay", id: "young", want: true},
 		{name: "older than the environment delay", id: "old"},
@@ -2012,10 +2031,20 @@ func TestUpdaterService_AutoUpdateDeferral(t *testing.T) {
 		{name: "label override longer than the age defers", id: "old", labels: map[string]string{imageref.UpdateDelayLabel: "72"}, want: true},
 		{name: "invalid label falls back to the environment delay", id: "young", labels: map[string]string{imageref.UpdateDelayLabel: "-1"}, want: true},
 		{name: "oversized label is capped instead of ignored", id: "old", labels: map[string]string{imageref.UpdateDelayLabel: "3000000"}, want: true},
+		{name: "opted-out container is never planned", id: "old", labels: map[string]string{labels.LabelUpdater: "false"}, want: true},
+		{name: "container listed in exclude mode is never planned", id: "old", names: []string{"/listed"}, want: true},
+		{name: "unlisted container in exclude mode is planned", id: "old", names: []string{"/other"}},
+		{name: "unlisted container in include mode is never planned", id: "old", names: []string{"/other"}, include: true, want: true},
+		{name: "container listed in include mode is planned", id: "old", names: []string{"/listed"}, include: true},
+		{name: "container labelled in include mode is planned", id: "old", labels: map[string]string{labels.LabelUpdater: "true"}, include: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, deferred(updater.ImageUpdateRecord{ID: tt.id}, container.Summary{Labels: tt.labels}))
+			skip := deferred
+			if tt.include {
+				skip = deferredInclude
+			}
+			require.Equal(t, tt.want, skip(updater.ImageUpdateRecord{ID: tt.id}, mobyContainer.Summary{Labels: tt.labels, Names: tt.names}))
 		})
 	}
 }
@@ -2072,14 +2101,14 @@ func TestUpdaterService_AutoUpdateDeferral_VulnerabilityGateBlock(t *testing.T) 
 
 	deferred, err := svc.autoUpdateDeferral(ctx, time.Now())
 	require.NoError(t, err)
-	assert.True(t, deferred(updater.ImageUpdateRecord{ID: "blocked"}, container.Summary{}))
-	assert.False(t, deferred(updater.ImageUpdateRecord{ID: "blocked-old-policy"}, container.Summary{}))
-	assert.False(t, deferred(updater.ImageUpdateRecord{ID: "pending"}, container.Summary{}))
+	assert.True(t, deferred(updater.ImageUpdateRecord{ID: "blocked"}, mobyContainer.Summary{}))
+	assert.False(t, deferred(updater.ImageUpdateRecord{ID: "blocked-old-policy"}, mobyContainer.Summary{}))
+	assert.False(t, deferred(updater.ImageUpdateRecord{ID: "pending"}, mobyContainer.Summary{}))
 
 	require.NoError(t, settingsService.SetBoolSetting(ctx, "vulnerabilityUpdateGateEnabled", false))
 	deferred, err = svc.autoUpdateDeferral(ctx, time.Now())
 	require.NoError(t, err)
-	assert.False(t, deferred(updater.ImageUpdateRecord{ID: "blocked"}, container.Summary{}))
+	assert.False(t, deferred(updater.ImageUpdateRecord{ID: "blocked"}, mobyContainer.Summary{}))
 }
 
 func updaterScopeContext(t *testing.T, target string, bodies map[string]any) context.Context {
@@ -2179,85 +2208,6 @@ func newTestNotificationService(t *testing.T, db *database.DB) *notification.Not
 	})
 }
 
-func TestEvaluateVulnerabilityGate(t *testing.T) {
-	tests := []struct {
-		name    string
-		wantErr string
-		found   types.VulnerabilitySeveritySummary
-		limits  types.VulnerabilitySeveritySummary
-	}{
-		{
-			name: "unlimited severities never block",
-			found: types.VulnerabilitySeveritySummary{
-				Critical: 9,
-				High:     40,
-				Medium:   100,
-				Low:      500,
-			},
-			limits: types.VulnerabilitySeveritySummary{
-				Critical: -1,
-				High:     -1,
-				Medium:   -1,
-				Low:      -1,
-			},
-		},
-		{
-			name: "counts at the limit pass",
-			found: types.VulnerabilitySeveritySummary{
-				Critical: 0,
-				High:     5,
-				Medium:   10,
-				Low:      20,
-			},
-			limits: types.VulnerabilitySeveritySummary{
-				Critical: 0,
-				High:     5,
-				Medium:   10,
-				Low:      20,
-			},
-		},
-		{
-			name:  "one severity over the limit blocks",
-			found: types.VulnerabilitySeveritySummary{Critical: 1},
-			limits: types.VulnerabilitySeveritySummary{
-				Critical: 0,
-				High:     -1,
-				Medium:   -1,
-				Low:      -1,
-			},
-			wantErr: "update blocked by vulnerability gate: 1 critical (limit 0)",
-		},
-		{
-			name: "every exceeded severity is reported",
-			found: types.VulnerabilitySeveritySummary{
-				Critical: 3,
-				High:     12,
-				Medium:   2,
-				Low:      7,
-			},
-			limits: types.VulnerabilitySeveritySummary{
-				Critical: 0,
-				High:     5,
-				Medium:   -1,
-				Low:      6,
-			},
-			wantErr: "update blocked by vulnerability gate: 3 critical (limit 0), 12 high (limit 5), 7 low (limit 6)",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := evaluateVulnerabilityGate(tt.found, tt.limits)
-
-			if tt.wantErr == "" {
-				require.NoError(t, err)
-				return
-			}
-			require.EqualError(t, err, tt.wantErr)
-			assert.ErrorIs(t, err, common.ErrForbidden)
-		})
-	}
-}
-
 func (f *fakeVulnerabilityScanner) ScanImageAndWait(_ context.Context, _, imageID string, _ types.Actor) (*types.VulnerabilityScanResult, error) {
 	f.scanned = append(f.scanned, imageID)
 	return f.result, f.err
@@ -2304,7 +2254,7 @@ func newGateDockerServer(t *testing.T, digest string) (*httptest.Server, *gateDo
 			calls.removed = append(calls.removed, ref)
 			delete(calls.present, ref)
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.MarshalWrite(w, []dockertypesimage.DeleteResponse{{Deleted: "sha256:scanned-image"}})
+			_ = json.MarshalWrite(w, []mobyImage.DeleteResponse{{Deleted: "sha256:scanned-image"}})
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/distribution/"):
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.MarshalWrite(w, map[string]any{
@@ -2323,7 +2273,7 @@ func newGateDockerServer(t *testing.T, digest string) (*httptest.Server, *gateDo
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.MarshalWrite(w, dockertypesimage.InspectResponse{ID: "sha256:scanned-image"})
+			_ = json.MarshalWrite(w, mobyImage.InspectResponse{ID: "sha256:scanned-image"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -2332,10 +2282,10 @@ func newGateDockerServer(t *testing.T, digest string) (*httptest.Server, *gateDo
 	return server, calls
 }
 
-func newGateTestUpdater(t *testing.T, db *database.DB, server *httptest.Server, scanner VulnerabilityScanner) *UpdaterService {
+func newGateTestUpdater(t *testing.T, db *database.DB, server *httptest.Server, scanner vulnerability.ImageScanner) *UpdaterService {
 	t.Helper()
 	ctx := t.Context()
-	require.NoError(t, db.AutoMigrate(&registry.ContainerRegistry{}, &kv.KVEntry{}))
+	require.NoError(t, db.AutoMigrate(&registryInternal.ContainerRegistry{}, &kv.KVEntry{}))
 	settingsService, err := settings.NewSettingsService(settings.SettingsServiceParams{
 		Ctx:    ctx,
 		DB:     db,
@@ -2354,9 +2304,9 @@ func newGateTestUpdater(t *testing.T, db *database.DB, server *httptest.Server, 
 	cfg := &config.Config{}
 	eventSvc := event.NewEventService(db, cfg, nil)
 	activitySvc := activity.NewActivityService(db, settingsService)
-	registrySvc := registry.NewContainerRegistryService(registry.ContainerRegistryServiceParams{
+	registrySvc := registryInternal.NewContainerRegistryService(registryInternal.ContainerRegistryServiceParams{
 		DB: db,
-		DockerClient: func(ctx context.Context) (registry.RegistryDaemonClient, error) {
+		DockerClient: func(ctx context.Context) (registryInternal.RegistryDaemonClient, error) {
 			return dockerSvc.GetClient(ctx)
 		},
 		KVService:       kv.NewKVService(db),
@@ -2395,9 +2345,6 @@ func newGateTestUpdater(t *testing.T, db *database.DB, server *httptest.Server, 
 		DB:            db,
 		DockerService: newUnreachableDockerService(t),
 	})
-	projectSvc.RegistryCredentialsProvider = environment.NewEnvironmentService(environment.EnvironmentServiceParams{
-		DB: db,
-	}).GetEnabledRegistryCredentials
 	svc, err := NewUpdaterService(UpdaterServiceParams{
 		DB:                   db,
 		EventService:         eventSvc,
@@ -2408,9 +2355,30 @@ func newGateTestUpdater(t *testing.T, db *database.DB, server *httptest.Server, 
 		ImageService:         imageSvc,
 		ImageUpdateService:   imageUpdateSvc,
 		VulnerabilityService: scanner,
+		BuildService:         newTestBuildService(t, db, dockerSvc, settingsService),
 	})
 	require.NoError(t, err)
 	return svc
+}
+
+func newTestBuildService(t *testing.T, db *database.DB, dockerSvc *dockerInternal.DockerClientService, settingsService *settings.SettingsService) *build.BuildService {
+	t.Helper()
+	eventSvc := event.NewEventService(db, &config.Config{}, nil)
+	buildSvc, err := build.NewBuildService(build.BuildServiceParams{
+		DB:            db,
+		LocalSettings: settingsService,
+		DockerService: dockerSvc,
+		GitRepository: gitrepo.NewGitRepositoryService(gitrepo.GitRepositoryServiceParams{
+			DB:                    db,
+			WorkDir:               t.TempDir(),
+			EventService:          eventSvc,
+			SettingsService:       settingsService,
+			CheckRemoteReferences: func(context.Context, string) error { return nil },
+		}),
+		EventService: eventSvc,
+	})
+	require.NoError(t, err)
+	return buildSvc
 }
 
 func TestUpdaterService_PullImageVulnerabilityGate(t *testing.T) {
@@ -2436,7 +2404,7 @@ func TestUpdaterService_PullImageVulnerabilityGate(t *testing.T) {
 		{
 			name:        "rejected image is removed and its update blocked",
 			scanner:     &fakeVulnerabilityScanner{result: &types.VulnerabilityScanResult{Summary: &types.VulnerabilitySeveritySummary{Critical: 1}}},
-			wantErr:     vulnerabilityGateBlockedPrefix + "1 critical (limit 0)",
+			wantErr:     vulnerability.UpdateGateBlockedPrefix + "1 critical (limit 0)",
 			wantPulls:   []string{digestRef},
 			wantRemoved: []string{digestRef},
 			wantBlocked: "1 critical (limit 0)",
@@ -2445,7 +2413,7 @@ func TestUpdaterService_PullImageVulnerabilityGate(t *testing.T) {
 		{
 			name:        "scan error fails without a block",
 			scanner:     &fakeVulnerabilityScanner{err: errors.New("trivy unavailable")},
-			wantErr:     vulnerabilityGateScanFailedPrefix + "trivy unavailable",
+			wantErr:     vulnerability.UpdateGateScanFailedPrefix + "trivy unavailable",
 			wantPulls:   []string{digestRef},
 			wantRemoved: []string{digestRef},
 		},
@@ -2484,4 +2452,81 @@ func TestUpdaterService_PullImageVulnerabilityGate(t *testing.T) {
 			assert.Equal(t, tt.wantBlocked, kit.FromPtr(record.BlockedReason))
 		})
 	}
+}
+
+func (fakeSkippedWorkflowTask) DecodeOutput(string, any) error { return workflow.ErrStepSkipped }
+
+func TestUpdaterService_ApplyAutoUpdateBusyWithPendingSource(t *testing.T) {
+	ctx := t.Context()
+	db := setupProjectTestDB(t)
+	require.NoError(t, db.Create(&imageupdate.ImageUpdateRecord{
+		ID:               "source-1",
+		ContainerID:      "iii999",
+		Repository:       "local/solo",
+		Tag:              "latest",
+		UpdateType:       imageupdate.UpdateTypeSource,
+		HasUpdate:        true,
+		NotificationSent: true,
+	}).Error)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/containers/json") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(admissionTestContainers))
+	}))
+	t.Cleanup(server.Close)
+
+	settingsService, err := settings.NewSettingsService(settings.SettingsServiceParams{
+		Ctx:    ctx,
+		DB:     db,
+		Config: &config.Config{},
+		Env:    settings.Env{},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(ctx))) })
+	require.NoError(t, settingsService.SetIntSetting(ctx, "autoUpdateDelay", 0))
+
+	dockerSvc := newSettingsDockerService(t, newTestDockerClient(t, server))
+	eventSvc := event.NewEventService(db, &config.Config{}, nil)
+	activitySvc := activity.NewActivityService(db, settingsService)
+	harness := flowtest.New(t, activitySvc)
+	admission := runs.NewAdmission(harness.Runtime.Service(), t.Name())
+	require.NoError(t, admission.Register(harness.Runtime))
+	harness.Start(t)
+
+	svc, err := NewUpdaterService(UpdaterServiceParams{
+		DB:              db,
+		SettingsService: settingsService,
+		DockerService:   dockerSvc,
+		EventService:    eventSvc,
+		ActivityService: activitySvc,
+		Admission:       admission,
+		ImageUpdateService: imageupdate.NewImageUpdateService(imageupdate.ImageUpdateServiceParams{
+			DB:              db,
+			DockerService:   dockerSvc,
+			SettingsService: settingsService,
+		}),
+		BuildService: newTestBuildService(t, db, dockerSvc, settingsService),
+	})
+	require.NoError(t, err)
+
+	held, admitted, err := admission.TryAcquire(ctx, types.SchedulerAdmissionKey{Scope: "updater", ID: "container:solo"})
+	require.NoError(t, err)
+	require.True(t, admitted)
+	defer held.Release(ctx)
+
+	runCtx := jobcontext.WithExecution(ctx, types.SchedulerRun{
+		ID:      "run",
+		Outcome: types.SchedulerOutcome{Targets: []types.TargetOutcome{{ID: "auto-update", RecoveryData: []byte(`{}`)}}},
+	}, nil)
+	out, err := svc.applyAutoUpdate(runCtx, flow.Task{Task: fakeSkippedWorkflowTask{}})
+	require.NoError(t, err)
+	applied, ok := out.(autoUpdateApplied)
+	require.True(t, ok)
+	assert.False(t, applied.Completed)
+	assert.True(t, applied.Busy)
+	assert.False(t, applied.Started)
 }

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 	acfstypes "kit.getarcane.app/acfs/types"
 
@@ -58,7 +58,7 @@ func PersistEffectiveEnvContent(ctx context.Context, projectPath, projectsDirect
 	}
 
 	if state.HasGitSource && state.HasEffective && envContent == state.EffectiveContent {
-		storedEffectiveContent, buildErr := projects.BuildEffectiveEnvContent(state.GitContent, state.OverrideContent)
+		storedEffectiveContent, buildErr := projects.BuildEffectiveEnvContent(state.GitContent, state.OverrideContent, nil)
 		if buildErr == nil && envContent == storedEffectiveContent {
 			return nil
 		}
@@ -78,7 +78,7 @@ func PersistEffectiveEnvContent(ctx context.Context, projectPath, projectsDirect
 		return fmt.Errorf("build override env content: %w", err)
 	}
 
-	effectiveContent, err := projects.BuildEffectiveEnvContent(state.GitContent, overrideContent)
+	effectiveContent, err := projects.BuildEffectiveEnvContent(state.GitContent, overrideContent, nil)
 	if err != nil {
 		return fmt.Errorf("build effective env content: %w", err)
 	}
@@ -102,7 +102,7 @@ func ResolveStoredEffectiveEnvContent(state projects.ProjectEnvState) (string, e
 		return state.EffectiveContent, nil
 	}
 	if state.HasGitSource || state.HasOverride {
-		effectiveContent, err := projects.BuildEffectiveEnvContent(state.GitContent, state.OverrideContent)
+		effectiveContent, err := projects.BuildEffectiveEnvContent(state.GitContent, state.OverrideContent, nil)
 		if err != nil {
 			return "", fmt.Errorf("build effective env content: %w", err)
 		}
@@ -144,7 +144,7 @@ func ensureEffectiveEnvFile(ctx context.Context, projectPath, projectsDirectory 
 		return nil
 	}
 
-	effectiveContent, err := projects.BuildEffectiveEnvContent(state.GitContent, state.OverrideContent)
+	effectiveContent, err := projects.BuildEffectiveEnvContent(state.GitContent, state.OverrideContent, nil)
 	if err != nil {
 		return fmt.Errorf("build effective env content: %w", err)
 	}
@@ -253,7 +253,7 @@ func PrepareGitSyncEnvUpdate(ctx context.Context, projectPath string, gitEnvCont
 		return GitSyncEnvUpdate{}, err
 	}
 
-	effectiveContent, err := projects.BuildEffectiveEnvContent(*gitEnvContent, overrideContent)
+	effectiveContent, err := projects.BuildEffectiveEnvContent(*gitEnvContent, overrideContent, nil)
 	if err != nil {
 		return GitSyncEnvUpdate{}, fmt.Errorf("build effective env content: %w", err)
 	}
@@ -353,15 +353,19 @@ func LoadComposeMetadata(
 			return types.ComposeIdentity{ResolvedProjectName: normName}, err
 		}
 	}
+	composeFiles, envFiles, composeMeta, ok := projects.ComposeCacheDependencies(ctx, proj, dependencies, composeFile, projectsDirectory, autoInjectEnv)
 	meta := types.ComposeIdentity{
 		ServiceCount:        len(proj.Services),
 		ResolvedProjectName: cmp.Or(proj.Name, normName),
 		// Keep a COMPOSE_PROJECT_NAME override so containers match.
-		ComposeProjectName:  kit.Ternary(proj.Name != "" && proj.Name != normName, new(proj.Name), nil),
-		ExplicitProjectName: loadErr == nil && proj.Name != "" && proj.Name != normName,
+		ComposeProjectName:       kit.Ternary(proj.Name != "" && proj.Name != normName, new(proj.Name), nil),
+		ExplicitProjectName:      loadErr == nil && proj.Name != "" && proj.Name != normName,
+		ComposeFile:              kit.Ternary(ok, composeFile, ""),
+		ProjectTags:              composeMeta.ProjectTags,
+		ProjectTagsAuthoritative: composeMeta.ProjectTagsAuthoritative,
 	}
 
-	if composeFiles, envFiles, ok := projects.ComposeCacheDependencies(ctx, proj, dependencies, composeFile, projectsDirectory, autoInjectEnv); ok {
+	if ok {
 		if setErr := cache.Set(ctx, dirPath, fingerprint, dirPath, projectsDirectory, composeFile, composeFiles, envFiles, loadedAt, meta); setErr != nil {
 			slog.DebugContext(ctx, "failed to cache compose metadata", "path", dirPath, "error", setErr)
 		}

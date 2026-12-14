@@ -1,7 +1,7 @@
 import { m } from '#lib/paraglide/messages.js';
 import type { DockerInfo } from '#lib/types/dockerinfo.js';
 import type { PodmanInfo, PodmanInfoIDMap, PodmanStatus } from '#lib/types/podman.js';
-import { bytes, formatDateTimeShort } from '#lib/utils/formatting.js';
+import { bytes, firstLine, formatDateTimeShort } from '#lib/utils/formatting.js';
 
 type Value = string | number | null | undefined;
 
@@ -44,10 +44,6 @@ function shortCommit(commit: { ID?: string } | undefined | null): string {
 	return commit?.ID?.slice(0, 12) || '-';
 }
 
-function firstLine(value: string | undefined): string {
-	return value?.split('\n')[0]?.trim() ?? '';
-}
-
 function formatIdMap(entries: PodmanInfoIDMap[] | undefined): string {
 	return (entries ?? []).map((entry) => `${entry.container_id}:${entry.host_id}:${entry.size}`).join(', ');
 }
@@ -64,9 +60,32 @@ function storageDetails(entries: string[][]): EngineSection[] {
 	];
 }
 
+function uniqueStrings(values: Iterable<string>): string[] {
+	const seen = new Set<string>();
+	const result: string[] = [];
+	for (const raw of values) {
+		const value = raw.trim();
+		if (value && !seen.has(value)) {
+			seen.add(value);
+			result.push(value);
+		}
+	}
+	return result;
+}
+
 export function dockerEngineView(docker: DockerInfo): EngineView {
 	const swarm = docker.Swarm;
 	const swarmActive = !!swarm.LocalNodeState && swarm.LocalNodeState !== 'inactive';
+	const registryConfig = docker.RegistryConfig;
+	const indexEntries = Object.entries(registryConfig?.IndexConfigs ?? {});
+	const registryMirrors = uniqueStrings([
+		...(registryConfig?.Mirrors ?? []),
+		...indexEntries.flatMap(([, index]) => index.Mirrors ?? [])
+	]);
+	const insecureRegistries = uniqueStrings([
+		...indexEntries.filter(([, index]) => !index.Secure).map(([key, index]) => index.Name || key),
+		...(registryConfig?.InsecureRegistryCIDRs ?? [])
+	]);
 
 	let noProxyRow = info(m.docker_info_no_proxy(), docker.NoProxy);
 	if (docker.NoProxy) {
@@ -125,8 +144,7 @@ export function dockerEngineView(docker: DockerInfo): EngineView {
 					info(m.common_architecture(), docker.Architecture),
 					info(m.docker_info_kernel_version_label(), docker.KernelVersion),
 					info(m.docker_info_system_time(), formatTime(docker.SystemTime), false),
-					info(m.docker_info_root_dir(), docker.DockerRootDir),
-					info(m.docker_info_index_server_label(), docker.IndexServerAddress)
+					info(m.docker_info_root_dir(), docker.DockerRootDir)
 				]
 			},
 			{
@@ -167,6 +185,14 @@ export function dockerEngineView(docker: DockerInfo): EngineView {
 					info(m.docker_info_https_proxy(), docker.HttpsProxy),
 					noProxyRow,
 					...addressPoolRows
+				]
+			},
+			{
+				title: m.registries_title(),
+				rows: [
+					info(m.docker_info_index_server_label(), docker.IndexServerAddress),
+					{ kind: 'tags', label: m.registry_mirrors(), items: registryMirrors, mono: true },
+					{ kind: 'tags', label: m.insecure_registries(), items: insecureRegistries, mono: true }
 				]
 			},
 			{

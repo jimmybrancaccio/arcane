@@ -23,7 +23,7 @@ import (
 	"go.uber.org/fx"
 	"gorm.io/gorm"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/normalization"
 	"kit.getarcane.app/sys/crypto"
 
@@ -106,7 +106,7 @@ func (s *ApnsService) Enabled(ctx context.Context) bool {
 
 func (s *ApnsService) signer(ctx context.Context) (*relaySigner, error) {
 	stored := s.settings.GetStringSetting(ctx, "apnsSigningKey")
-	algorithm := strings.ToLower(s.config.ApnsKeyAlgorithm)
+	algorithm := "ml-dsa-87"
 	var seed []byte
 	if stored != "" {
 		decrypted, err := crypto.Decrypt(stored)
@@ -137,6 +137,7 @@ func (s *ApnsService) signer(ctx context.Context) (*relaySigner, error) {
 	}
 
 	switch algorithm {
+	// Stored keys from before ML-DSA-87 keep working until their channel is revoked.
 	case "ed25519":
 		key := ed25519.NewKeyFromSeed(seed)
 		return &relaySigner{
@@ -184,47 +185,48 @@ func (s *ApnsService) relayRequest(ctx context.Context, method, path string, bod
 	return resp.StatusCode, respBody, nil
 }
 
-func (s *ApnsService) EnsureChannel(ctx context.Context) (string, error) {
+// EnsureChannel returns the channel with its signer, so a concurrent revoke cannot split the pair.
+func (s *ApnsService) EnsureChannel(ctx context.Context) (string, *relaySigner, error) {
 	if !s.Enabled(ctx) {
-		return "", common.ErrApnsDisabled
+		return "", nil, common.ErrApnsDisabled
 	}
 	s.channelMu.Lock()
 	defer s.channelMu.Unlock()
-	if channelID := s.settings.GetStringSetting(ctx, "apnsChannelId"); channelID != "" {
-		return channelID, nil
-	}
 	signer, err := s.signer(ctx)
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	if channelID := s.settings.GetStringSetting(ctx, "apnsChannelId"); channelID != "" {
+		return channelID, signer, nil
 	}
 	body, err := json.Marshal(map[string]string{"algorithm": signer.algorithm, "publicKey": base64.StdEncoding.EncodeToString(signer.publicKey)})
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal channel registration: %w", err)
+		return "", nil, fmt.Errorf("failed to marshal channel registration: %w", err)
 	}
 	status, respBody, err := s.relayRequest(ctx, http.MethodPost, "/v1/channels", body, nil)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if status != http.StatusCreated && status != http.StatusOK {
-		return "", fmt.Errorf("channel registration returned %d: %s: %w", status, strings.TrimSpace(string(respBody)), common.ErrApnsRelay)
+		return "", nil, fmt.Errorf("channel registration returned %d: %s: %w", status, strings.TrimSpace(string(respBody)), common.ErrApnsRelay)
 	}
 	var parsed struct {
 		ChannelID string `json:"channelId"`
 	}
 	if unmarshalErr := json.Unmarshal(respBody, &parsed); unmarshalErr != nil || parsed.ChannelID == "" {
-		return "", fmt.Errorf("channel registration returned no channel id: %w", common.ErrApnsRelay)
+		return "", nil, fmt.Errorf("channel registration returned no channel id: %w", common.ErrApnsRelay)
 	}
 	if updateSettingErr := s.settings.UpdateSetting(ctx, "apnsChannelId", parsed.ChannelID); updateSettingErr != nil {
-		return "", updateSettingErr
+		return "", nil, updateSettingErr
 	}
 	slog.InfoContext(ctx, "Registered push relay channel", "channelId", parsed.ChannelID, "algorithm", signer.algorithm)
-	return parsed.ChannelID, nil
+	return parsed.ChannelID, signer, nil
 }
 
 func (s *ApnsService) ApplyEnabledUpdates(ctx context.Context, updates []types.SettingUpdate, rescheduleOutbox func() error) {
 	for _, update := range updates {
 		if update.Value == "true" {
-			if _, err := s.EnsureChannel(ctx); err != nil {
+			if _, _, err := s.EnsureChannel(ctx); err != nil {
 				slog.WarnContext(ctx, "Failed to register push relay channel", "error", err)
 			}
 			continue
@@ -263,6 +265,10 @@ func (s *ApnsService) RevokeChannel(ctx context.Context) error {
 		}
 		slog.InfoContext(ctx, "Revoked push relay channel", "channelId", channelID)
 	}
+	// The next channel gets a fresh key in the configured algorithm.
+	if err := s.settings.UpdateSetting(ctx, "apnsSigningKey", ""); err != nil {
+		return err
+	}
 	if err := s.db.WithContext(ctx).Where("1 = 1").Delete(&Device{}).Error; err != nil {
 		return fmt.Errorf("failed to delete push devices: %w", err)
 	}
@@ -273,11 +279,7 @@ func (s *ApnsService) RevokeChannel(ctx context.Context) error {
 }
 
 func (s *ApnsService) IssuePairingToken(ctx context.Context) (types.ApnsPairingToken, error) {
-	channelID, err := s.EnsureChannel(ctx)
-	if err != nil {
-		return types.ApnsPairingToken{}, err
-	}
-	signer, err := s.signer(ctx)
+	channelID, signer, err := s.EnsureChannel(ctx)
 	if err != nil {
 		return types.ApnsPairingToken{}, err
 	}
@@ -319,18 +321,21 @@ func deviceDTO(d Device) types.ApnsDevice {
 }
 
 func (s *ApnsService) Status(ctx context.Context, userID string) (types.ApnsStatus, error) {
-	status := types.ApnsStatus{Enabled: s.Enabled(ctx), RelayURL: s.config.ApnsRelayUrl, Devices: []types.ApnsDevice{}}
-	if status.Enabled {
-		status.ChannelID = s.settings.GetStringSetting(ctx, "apnsChannelId")
-	}
+	enabled := s.Enabled(ctx)
 	var devices []Device
 	if err := s.db.WithContext(ctx).Where("user_id = ?", userID).Order("created_at ASC").Find(&devices).Error; err != nil {
-		return status, fmt.Errorf("failed to list push devices: %w", err)
+		return types.ApnsStatus{}, fmt.Errorf("failed to list push devices: %w", err)
 	}
+	deviceDTOs := make([]types.ApnsDevice, 0, len(devices))
 	for _, d := range devices {
-		status.Devices = append(status.Devices, deviceDTO(d))
+		deviceDTOs = append(deviceDTOs, deviceDTO(d))
 	}
-	return status, nil
+	return types.ApnsStatus{
+		Enabled:   enabled,
+		RelayURL:  s.config.ApnsRelayUrl,
+		ChannelID: kit.Ternary(enabled, s.settings.GetStringSetting(ctx, "apnsChannelId"), ""),
+		Devices:   deviceDTOs,
+	}, nil
 }
 
 func (s *ApnsService) RegisterDevice(ctx context.Context, userID string, req types.ApnsRegisterDeviceRequest) (types.ApnsDevice, error) {
@@ -364,14 +369,19 @@ func (s *ApnsService) RegisterDevice(ctx context.Context, userID string, req typ
 	case err == nil && existing.UserID != userID:
 		return types.ApnsDevice{}, common.ErrApnsDeviceConflict
 	case err == nil:
-		existing.Label = req.Label
-		existing.Events = events
-		existing.EnvironmentIDs = environmentIDs
-		existing.LastSeenAt = &now
-		if updateDeviceErr := s.db.WithContext(ctx).Save(&existing).Error; updateDeviceErr != nil {
+		updated := Device{
+			BaseModel:      existing.BaseModel,
+			UserID:         existing.UserID,
+			RecipientID:    existing.RecipientID,
+			Label:          req.Label,
+			Events:         events,
+			EnvironmentIDs: environmentIDs,
+			LastSeenAt:     new(now),
+		}
+		if updateDeviceErr := s.db.WithContext(ctx).Save(&updated).Error; updateDeviceErr != nil {
 			return types.ApnsDevice{}, fmt.Errorf("failed to update push device: %w", updateDeviceErr)
 		}
-		return deviceDTO(existing), nil
+		return deviceDTO(updated), nil
 	case !errors.Is(err, gorm.ErrRecordNotFound):
 		return types.ApnsDevice{}, fmt.Errorf("failed to load push device: %w", err)
 	}
@@ -432,11 +442,7 @@ func (s *ApnsService) TestDevice(ctx context.Context, userID, id string) error {
 	if err != nil {
 		return err
 	}
-	channelID, err := s.EnsureChannel(ctx)
-	if err != nil {
-		return err
-	}
-	signer, err := s.signer(ctx)
+	channelID, signer, err := s.EnsureChannel(ctx)
 	if err != nil {
 		return err
 	}
@@ -600,12 +606,7 @@ func (s *ApnsService) drainOutbox(ctx context.Context) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	channelID, err := s.EnsureChannel(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "Push outbox drain skipped", "error", err)
-		return err
-	}
-	signer, err := s.signer(ctx)
+	channelID, signer, err := s.EnsureChannel(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "Push outbox drain skipped", "error", err)
 		return err

@@ -2,43 +2,117 @@ package services
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/containerd/errdefs"
 	"github.com/libtnb/sqlite"
-	"github.com/moby/moby/api/types/swarm"
-	"github.com/moby/moby/api/types/system"
-	"github.com/moby/moby/client"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobySystem "github.com/moby/moby/api/types/system"
+	mobyClient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"kit.getarcane.app/docker/streams/bus"
-
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/docker"
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
+	"getarcane.dev/arcane/v3/pkg/jsonx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/types/v3"
 )
 
-func newSwarmTestDockerClient(t *testing.T, server *httptest.Server) *client.Client {
+func newSwarmTestDockerClient(t *testing.T, server *httptest.Server) *mobyClient.Client {
 	t.Helper()
-	cli, err := client.New(
-		client.WithHost(server.URL),
-		client.WithAPIVersion("1.41"),
-		client.WithHTTPClient(server.Client()),
+	cli, err := mobyClient.New(
+		mobyClient.WithHost(server.URL),
+		mobyClient.WithAPIVersion("1.41"),
+		mobyClient.WithHTTPClient(server.Client()),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cli.Close() })
 	return cli
+}
+
+func TestService_UpdateService_DecodesDurationNanoSpec(t *testing.T) {
+	ctx := t.Context()
+	var updatedSpec mobySwarm.ServiceSpec
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1.41/services/service-1/update":
+			if !assert.Equal(t, "12", r.URL.Query().Get("version")) {
+				return
+			}
+			if !assert.NoError(t, json.UnmarshalRead(r.Body, &updatedSpec, jsonx.DurationNano)) {
+				return
+			}
+			if !assert.NoError(t, json.MarshalWrite(w, map[string]any{"Warnings": []string{"updated"}})) {
+				return
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	dockerService := newSettingsDockerService(t, newSwarmTestDockerClient(t, server))
+	svc := NewService(ServiceParams{
+		Secrets:       testSecretHooks(),
+		DockerService: dockerService,
+		EnsureManager: func(context.Context) error { return nil },
+	})
+
+	resp, err := svc.UpdateService(ctx, "service-1", types.SwarmServiceUpdateRequest{
+		Version: 12,
+		Spec: jsontext.Value(`{
+			"Name": "the-service",
+			"TaskTemplate": {
+				"ContainerSpec": {
+					"Image": "nginx:1.27",
+					"StopGracePeriod": 10000000000
+				},
+				"RestartPolicy": {
+					"Condition": "any",
+					"Delay": 5000000000
+				}
+			},
+			"Mode": {
+				"Replicated": {
+					"Replicas": 2
+				}
+			},
+			"UpdateConfig": {
+				"Parallelism": 1,
+				"Delay": 10000000000,
+				"Monitor": 5000000000
+			}
+		}`),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"updated"}, resp.Warnings)
+	require.Equal(t, "the-service", updatedSpec.Name)
+	require.NotNil(t, updatedSpec.TaskTemplate.ContainerSpec)
+	require.Equal(t, "nginx:1.27", updatedSpec.TaskTemplate.ContainerSpec.Image)
+	require.NotNil(t, updatedSpec.TaskTemplate.ContainerSpec.StopGracePeriod)
+	require.Equal(t, 10*time.Second, *updatedSpec.TaskTemplate.ContainerSpec.StopGracePeriod)
+	require.NotNil(t, updatedSpec.TaskTemplate.RestartPolicy)
+	require.NotNil(t, updatedSpec.TaskTemplate.RestartPolicy.Delay)
+	require.Equal(t, 5*time.Second, *updatedSpec.TaskTemplate.RestartPolicy.Delay)
+	require.NotNil(t, updatedSpec.UpdateConfig)
+	require.Equal(t, 10*time.Second, updatedSpec.UpdateConfig.Delay)
+	require.Equal(t, 5*time.Second, updatedSpec.UpdateConfig.Monitor)
 }
 
 func TestService_ScaleService_HandlesServiceModes(t *testing.T) {
@@ -47,7 +121,7 @@ func TestService_ScaleService_HandlesServiceModes(t *testing.T) {
 	maxConcurrent := uint64(2)
 
 	tests := []struct {
-		assertMode func(*testing.T, swarm.ServiceMode)
+		assertMode func(*testing.T, mobySwarm.ServiceMode)
 		name       string
 		modeJSON   string
 		wantErr    bool
@@ -55,7 +129,7 @@ func TestService_ScaleService_HandlesServiceModes(t *testing.T) {
 		{
 			name:     "replicated",
 			modeJSON: `{"Replicated":{}}`,
-			assertMode: func(t *testing.T, mode swarm.ServiceMode) {
+			assertMode: func(t *testing.T, mode mobySwarm.ServiceMode) {
 				t.Helper()
 				require.NotNil(t, mode.Replicated)
 				require.NotNil(t, mode.Replicated.Replicas)
@@ -66,7 +140,7 @@ func TestService_ScaleService_HandlesServiceModes(t *testing.T) {
 		{
 			name:     "replicated job",
 			modeJSON: `{"ReplicatedJob":{"MaxConcurrent":2}}`,
-			assertMode: func(t *testing.T, mode swarm.ServiceMode) {
+			assertMode: func(t *testing.T, mode mobySwarm.ServiceMode) {
 				t.Helper()
 				require.Nil(t, mode.Replicated)
 				require.NotNil(t, mode.ReplicatedJob)
@@ -91,16 +165,16 @@ func TestService_ScaleService_HandlesServiceModes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			updateCalls := 0
-			var updatedSpec swarm.ServiceSpec
+			var updatedSpec mobySwarm.ServiceSpec
 
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/v1.41/info":
-					if !assert.NoError(t, json.MarshalWrite(w, system.Info{
-						Swarm: swarm.Info{
-							LocalNodeState:   swarm.LocalNodeStateActive,
+					if !assert.NoError(t, json.MarshalWrite(w, mobySystem.Info{
+						Swarm: mobySwarm.Info{
+							LocalNodeState:   mobySwarm.LocalNodeStateActive,
 							ControlAvailable: true,
 						},
 					})) {
@@ -113,7 +187,7 @@ func TestService_ScaleService_HandlesServiceModes(t *testing.T) {
 					if !assert.Equal(t, "7", r.URL.Query().Get("version")) {
 						return
 					}
-					if !assert.NoError(t, json.UnmarshalRead(r.Body, &updatedSpec)) {
+					if !assert.NoError(t, json.UnmarshalRead(r.Body, &updatedSpec, jsonx.DurationNano)) {
 						return
 					}
 					if !assert.NoError(t, json.MarshalWrite(w, map[string]any{"Warnings": []string{"updated"}})) {
@@ -126,7 +200,11 @@ func TestService_ScaleService_HandlesServiceModes(t *testing.T) {
 			t.Cleanup(server.Close)
 
 			dockerService := newSettingsDockerService(t, newSwarmTestDockerClient(t, server))
-			svc := NewService(dockerService, func(context.Context) error { return nil }, nil, testSecretHooks())
+			svc := NewService(ServiceParams{
+				Secrets:       testSecretHooks(),
+				DockerService: dockerService,
+				EnsureManager: func(context.Context) error { return nil },
+			})
 
 			resp, err := svc.ScaleService(ctx, "service-1", replicas)
 			if tt.wantErr {
@@ -177,7 +255,7 @@ func TestAggregateMergesEnvironments(t *testing.T) {
 		},
 	})
 
-	body, err := (&Service{}).Aggregate(ctx, pagination.QueryParams{Params: pagination.Params{Limit: 20}})
+	body, err := handlerutil.AggregatePaginated(ctx, servicePagination, pagination.QueryParams{Params: pagination.Params{Limit: 20}})
 	require.NoError(t, err)
 
 	require.Len(t, body.Data, 2)
@@ -187,7 +265,7 @@ func TestAggregateMergesEnvironments(t *testing.T) {
 	require.Equal(t, "c", body.FailedEnvironments[0].Environment.ID)
 }
 
-func newSettingsDockerService(t *testing.T, dockerClient *client.Client) *docker.DockerClientService {
+func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) *dockerInternal.DockerClientService {
 	t.Helper()
 
 	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -202,7 +280,7 @@ func newSettingsDockerService(t *testing.T, dockerClient *client.Client) *docker
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context()))) })
-	return docker.NewDockerClientService(t.Context(), db, settingsService, bus.Config{}).WithClient(dockerClient)
+	return dockerInternal.NewDockerClientService(t.Context(), db, settingsService, dockerInternal.ClientServiceOptions{}).WithClient(dockerClient)
 }
 
 func testSecretHooks() types.SwarmSecretHooks {
@@ -210,7 +288,7 @@ func testSecretHooks() types.SwarmSecretHooks {
 		Resolve: func(context.Context, types.SecretOwner) (types.SecretResolution, error) {
 			return types.SecretResolution{}, nil
 		},
-		Prepare: func(_ context.Context, spec swarm.ServiceSpec, _ types.SecretResolution) (swarm.ServiceSpec, error) {
+		Prepare: func(_ context.Context, spec mobySwarm.ServiceSpec, _ types.SecretResolution) (mobySwarm.ServiceSpec, error) {
 			return spec, nil
 		},
 		Record: func(context.Context, types.SecretOwner, types.SecretResolution) error { return nil },

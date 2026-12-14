@@ -24,8 +24,6 @@ import type {
 	SwarmStackDeployRequest,
 	SwarmStackDeployResponse,
 	SwarmStackInspect,
-	SwarmStackRenderConfigRequest,
-	SwarmStackRenderConfigResponse,
 	SwarmStackSource,
 	SwarmUnlockKeyResponse,
 	SwarmUnlockRequest,
@@ -93,6 +91,12 @@ class SwarmService extends BaseAPIService {
 	async rollbackService(serviceId: string, environmentId: string): Promise<SwarmServiceUpdateResponse> {
 		return this.handleResponse(
 			this.api.post(`/agents/${environmentId}/swarm/services/${serviceId}`, undefined, { params: { action: 'rollback' } })
+		);
+	}
+
+	async forceUpdateService(serviceId: string, environmentId: string): Promise<SwarmServiceUpdateResponse> {
+		return this.handleResponse(
+			this.api.post(`/agents/${environmentId}/swarm/services/${serviceId}`, undefined, { params: { action: 'force-update' } })
 		);
 	}
 
@@ -216,6 +220,10 @@ class SwarmService extends BaseAPIService {
 		await this.handleResponse(this.api.post(`/agents/${environmentId}/swarm/stacks/${name}/up`));
 	}
 
+	async forceUpdateStack(name: string, environmentId: string): Promise<void> {
+		await this.handleResponse(this.api.post(`/agents/${environmentId}/swarm/stacks/${name}/force-update`));
+	}
+
 	async downStack(name: string, environmentId: string): Promise<void> {
 		await this.handleResponse(this.api.post(`/agents/${environmentId}/swarm/stacks/${name}/down`));
 	}
@@ -246,13 +254,6 @@ class SwarmService extends BaseAPIService {
 			params
 		});
 		return res.data;
-	}
-
-	async renderStackConfig(
-		request: SwarmStackRenderConfigRequest,
-		environmentId: string
-	): Promise<SwarmStackRenderConfigResponse> {
-		return this.handleResponse(this.api.post(`/agents/${environmentId}/swarm/stacks/config/render`, request));
 	}
 
 	async getSwarmInfo(environmentId: string): Promise<SwarmInfo> {

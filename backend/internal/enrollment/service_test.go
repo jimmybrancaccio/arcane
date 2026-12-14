@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/sys/crypto"
 
 	"getarcane.dev/arcane/v3/internal/apikey"
@@ -784,7 +784,7 @@ func TestEnrollmentService_EnrollMTLS_IssuesClientAssets(t *testing.T) {
 	require.NotNil(t, certBlock)
 	cert, err := x509.ParseCertificate(certBlock.Bytes)
 	require.NoError(t, err)
-	assert.Equal(t, "Lab-Server-env-mtls", cert.Subject.CommonName)
+	assert.Equal(t, "lab-server.agent.tunnel.internal", cert.Subject.CommonName)
 	csrBlock, _ := pem.Decode([]byte(csr))
 	request, err := x509.ParseCertificateRequest(csrBlock.Bytes)
 	require.NoError(t, err)

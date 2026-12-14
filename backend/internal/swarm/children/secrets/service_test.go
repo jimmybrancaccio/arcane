@@ -9,33 +9,32 @@ import (
 	"testing"
 
 	"github.com/libtnb/sqlite"
-	"github.com/moby/moby/api/types/swarm"
-	"github.com/moby/moby/client"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
-	"kit.getarcane.app/docker/streams/bus"
-
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/docker"
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/types/v3"
 )
 
 func TestService_UpdateSecret_ReplacesLabelsOnly(t *testing.T) {
-	current := swarm.Secret{
+	current := mobySwarm.Secret{
 		ID:      "secret-1",
-		Version: swarm.Version{Index: 4},
-		Spec: swarm.SecretSpec{
-			Annotations: swarm.Annotations{
+		Version: mobySwarm.Version{Index: 4},
+		Spec: mobySwarm.SecretSpec{
+			Annotations: mobySwarm.Annotations{
 				Name:   "db-pass",
 				Labels: map[string]string{"old": "label"},
 			},
-			Driver: &swarm.Driver{Name: "vault"},
+			Driver: &mobySwarm.Driver{Name: "vault"},
 		},
 	}
 	var updatedSpec map[string]any
@@ -56,10 +55,10 @@ func TestService_UpdateSecret_ReplacesLabelsOnly(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	cli, err := client.New(
-		client.WithHost(server.URL),
-		client.WithAPIVersion("1.41"),
-		client.WithHTTPClient(server.Client()),
+	cli, err := mobyClient.New(
+		mobyClient.WithHost(server.URL),
+		mobyClient.WithAPIVersion("1.41"),
+		mobyClient.WithHTTPClient(server.Client()),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cli.Close() })
@@ -82,7 +81,7 @@ func TestService_UpdateSecret_ReplacesLabelsOnly(t *testing.T) {
 }
 
 func TestMaterializeRetainsImmutableSecretVersions(t *testing.T) {
-	var stored []swarm.Secret
+	var stored []mobySwarm.Secret
 	creates := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -90,11 +89,11 @@ func TestMaterializeRetainsImmutableSecretVersions(t *testing.T) {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/secrets"):
 			assert.NoError(t, json.MarshalWrite(w, stored))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/secrets/create"):
-			var spec swarm.SecretSpec
+			var spec mobySwarm.SecretSpec
 			assert.NoError(t, json.UnmarshalRead(r.Body, &spec))
 			creates++
 			id := spec.Name + "-id"
-			stored = append(stored, swarm.Secret{ID: id, Spec: swarm.SecretSpec{Annotations: spec.Annotations}})
+			stored = append(stored, mobySwarm.Secret{ID: id, Spec: mobySwarm.SecretSpec{Annotations: spec.Annotations}})
 			assert.NoError(t, json.MarshalWrite(w, map[string]string{"ID": id}))
 		case r.Method == http.MethodGet:
 			for _, secret := range stored {
@@ -110,20 +109,20 @@ func TestMaterializeRetainsImmutableSecretVersions(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	dockerClient, err := client.New(client.WithHost(server.URL), client.WithAPIVersion("1.41"), client.WithHTTPClient(server.Client()))
+	dockerClient, err := mobyClient.New(mobyClient.WithHost(server.URL), mobyClient.WithAPIVersion("1.41"), mobyClient.WithHTTPClient(server.Client()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dockerClient.Close() })
 	service := NewService(newSettingsDockerService(t, dockerClient), func(context.Context) error { return nil })
-	first := types.SwarmSecret{Spec: swarm.SecretSpec{
-		Annotations: swarm.Annotations{Name: "arcane-infisical-first", Labels: map[string]string{"getarcane.app/infisical": "true"}},
+	first := types.SwarmSecret{Spec: mobySwarm.SecretSpec{
+		Annotations: mobySwarm.Annotations{Name: "arcane-infisical-first", Labels: map[string]string{"getarcane.app/infisical": "true"}},
 		Data:        []byte("private-first"),
 	}}
 	result, err := service.Materialize(t.Context(), first)
 	require.NoError(t, err)
 	_, err = service.Materialize(t.Context(), first)
 	require.NoError(t, err)
-	second := types.SwarmSecret{Spec: swarm.SecretSpec{
-		Annotations: swarm.Annotations{Name: "arcane-infisical-second", Labels: map[string]string{"getarcane.app/infisical": "true"}},
+	second := types.SwarmSecret{Spec: mobySwarm.SecretSpec{
+		Annotations: mobySwarm.Annotations{Name: "arcane-infisical-second", Labels: map[string]string{"getarcane.app/infisical": "true"}},
 		Data:        []byte("private-second"),
 	}}
 	_, err = service.Materialize(t.Context(), second)
@@ -165,7 +164,7 @@ func TestAggregateMergesEnvironments(t *testing.T) {
 		},
 	})
 
-	body, err := (&Service{}).Aggregate(ctx, pagination.QueryParams{Params: pagination.Params{Limit: 20}})
+	body, err := handlerutil.AggregatePaginated(ctx, secretPagination, pagination.QueryParams{Params: pagination.Params{Limit: 20}})
 	require.NoError(t, err)
 
 	require.Len(t, body.Data, 2)
@@ -175,7 +174,7 @@ func TestAggregateMergesEnvironments(t *testing.T) {
 	require.Equal(t, "c", body.FailedEnvironments[0].Environment.ID)
 }
 
-func newSettingsDockerService(t *testing.T, dockerClient *client.Client) *docker.DockerClientService {
+func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) *dockerInternal.DockerClientService {
 	t.Helper()
 
 	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -190,5 +189,5 @@ func newSettingsDockerService(t *testing.T, dockerClient *client.Client) *docker
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context()))) })
-	return docker.NewDockerClientService(t.Context(), db, settingsService, bus.Config{}).WithClient(dockerClient)
+	return dockerInternal.NewDockerClientService(t.Context(), db, settingsService, dockerInternal.ClientServiceOptions{}).WithClient(dockerClient)
 }

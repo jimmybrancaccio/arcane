@@ -1,5 +1,5 @@
 export type BackupStatus = 'running' | 'succeeded' | 'failed';
-export type BackupTrigger = 'manual' | 'scheduled' | 'safety' | 'manager';
+export type BackupTrigger = 'manual' | 'scheduled' | 'safety' | 'manager' | 'discovered';
 
 export type BackupFileEntry = {
 	path: string;
@@ -54,6 +54,8 @@ export type SystemBackupPolicy = {
 	schedule: string;
 	s3DestinationId?: string;
 	s3DestinationName?: string;
+	selectionMode: SystemVolumeSelectionMode;
+	environmentIds: string[];
 	retentionCount: number;
 	enabled: boolean;
 	localEnabled: boolean;
@@ -71,13 +73,44 @@ export type UpdateBackupPolicy = {
 	s3Enabled: boolean;
 };
 
+export type UpdateSystemBackupPolicy = UpdateBackupPolicy & {
+	selectionMode: SystemVolumeSelectionMode;
+	environmentIds: string[];
+};
+
+export type SystemBackupOption = {
+	id: string;
+	name: string;
+	available: boolean;
+};
+
 export type SystemBackupPolicyCollection = {
 	policies: SystemBackupPolicy[];
 	recoveryKeyStored: boolean;
+	localDockerEnabled?: boolean;
 };
 
 export type SystemBackupRecoveryKey = {
 	recoveryKey: string;
+};
+
+export type RecoveryKeyCheckStatus = 'valid' | 'invalid' | 'missing' | 'error';
+
+export type BackupRepositoryKind = 'system' | 'volumes';
+
+export type BackupRepositoryKeyCheck = {
+	kind: BackupRepositoryKind;
+	destination: 'local' | 's3';
+	s3DestinationId?: string;
+	s3DestinationName?: string;
+	instanceId?: string;
+	status: RecoveryKeyCheckStatus;
+	error?: string;
+	snapshots: number;
+};
+
+export type SystemBackupRecoveryKeyCheck = {
+	repositories: BackupRepositoryKeyCheck[];
 };
 
 export type CreateSystemBackupRequest = {
@@ -85,9 +118,11 @@ export type CreateSystemBackupRequest = {
 	s3DestinationId?: string;
 	recoveryKey?: string;
 	policyId?: string;
+	selectionMode?: SystemVolumeSelectionMode;
+	environmentIds?: string[];
 };
 
-export type BackupManagementType = 'system' | 'volume';
+export type BackupManagementType = 'system' | 'volume' | 'project';
 
 export type SystemVolumeSelectionMode = 'all' | 'allowlist' | 'blocklist';
 
@@ -156,7 +191,27 @@ export type SystemVolumeBackupHistoryEntry = {
 	type: BackupManagementType;
 	resourceType: string;
 	resourceName: string;
+	resourceId?: string;
+	resourceMissing?: boolean;
 	size: number;
+};
+
+export type BackupRepositoryStats = {
+	updatedAt: string;
+	id: string;
+	kind: BackupRepositoryKind;
+	destination: 'local' | 's3';
+	s3DestinationId?: string;
+	s3DestinationName?: string;
+	snapshotCount: number;
+	storedBytes: number;
+	rawBytes: number;
+	logicalBytes: number;
+};
+
+export type BackupStorageStats = {
+	lastBackup?: SystemVolumeBackupHistoryEntry;
+	repositories: BackupRepositoryStats[];
 };
 
 export type BackupRunAccepted = {

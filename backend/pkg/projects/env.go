@@ -17,7 +17,7 @@ import (
 	"github.com/compose-spec/compose-go/v2/consts"
 	"github.com/compose-spec/compose-go/v2/dotenv"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
 	acfstypes "kit.getarcane.app/acfs/types"
 	"kit.getarcane.app/cache"
@@ -127,12 +127,7 @@ func (l *EnvLoader) LoadEnvironment(ctx context.Context) (envMap, injectionVars 
 	envMap = allowedProcessEnv()
 	injectionVars = make(EnvMap)
 
-	if strings.TrimSpace(l.projectsDir) != "" {
-		globalEnvPath := filepath.Join(l.projectsDir, GlobalEnvFileName)
-		if loadAndMergeGlobalEnvErr := l.loadAndMergeGlobalEnv(ctx, globalEnvPath, envMap, injectionVars); loadAndMergeGlobalEnvErr != nil && !errors.Is(loadAndMergeGlobalEnvErr, os.ErrNotExist) {
-			slog.WarnContext(ctx, "Failed to load global env", "path", globalEnvPath, "error", loadAndMergeGlobalEnvErr)
-		}
-	}
+	mergeGlobalEnv(ctx, l.projectsDir, envMap, injectionVars)
 
 	// COMPOSE_DISABLE_ENV_FILE skips the project .env entirely, as `docker
 	// compose` does. It is read from the sources merged so far — in practice
@@ -185,13 +180,19 @@ func (l *EnvLoader) mergeComposeEnvFiles(ctx context.Context, envMap, injectionV
 	mergeComposeEnvFiles(ctx, l.workdir, envMap, parse, onMerged)
 }
 
-func (l *EnvLoader) loadAndMergeGlobalEnv(ctx context.Context, path string, envMap, injectionVars EnvMap) error {
+// mergeGlobalEnv adds the global variables of projectsDir to envMap, and to injectionVars except the arcane:noinject ones.
+func mergeGlobalEnv(ctx context.Context, projectsDir string, envMap, injectionVars EnvMap) {
+	if strings.TrimSpace(projectsDir) == "" {
+		return
+	}
+	path := filepath.Join(projectsDir, GlobalEnvFileName)
 	entry, err := loadCachedEnvFile(ctx, globalEnvFileCache, path, path, envMap)
 	if err != nil {
-		return err
+		slog.WarnContext(ctx, "Failed to load global env", "path", path, "error", err)
+		return
 	}
 	if !entry.exists {
-		return os.ErrNotExist
+		return
 	}
 
 	for k, v := range entry.values {
@@ -202,7 +203,6 @@ func (l *EnvLoader) loadAndMergeGlobalEnv(ctx context.Context, path string, envM
 	}
 
 	slog.DebugContext(ctx, "Merged global env into environment map", "totalEnvCount", len(envMap))
-	return nil
 }
 
 func (l *EnvLoader) loadAndMergeProjectEnv(ctx context.Context, path string, envMap, injectionVars EnvMap) error {
@@ -373,18 +373,19 @@ func WithTransientValidationEnvFile(ctx context.Context, projectPath string, eff
 		}
 
 		defer func() {
+			// The restore must survive a cancelled request, or the unsaved .env stays on disk.
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
 			var restoreErr error
 			switch {
 			case originalExists:
-				restoreErr = WriteProjectFile(ctx, projectPath, projectPath, ".env", string(originalContent))
+				restoreErr = WriteProjectFile(restoreCtx, projectPath, projectPath, ".env", string(originalContent))
 			default:
-				restoreErr = acfs.Root{Path: projectPath}.Remove(ctx, "/.env")
+				restoreErr = acfs.Root{Path: projectPath}.Remove(restoreCtx, "/.env")
 			}
 
 			if restoreErr != nil && !errors.Is(restoreErr, os.ErrNotExist) {
-				if err == nil {
-					err = fmt.Errorf("restore env file after compose validation: %w", restoreErr)
-				}
+				err = errors.Join(err, fmt.Errorf("restore env file after compose validation: %w", restoreErr))
 			}
 		}()
 	}
@@ -396,13 +397,13 @@ func WithTransientValidationEnvFile(ctx context.Context, projectPath string, eff
 	return run()
 }
 
-func BuildEffectiveEnvContent(gitContent, overrideContent string) (string, error) {
-	contextEnv := make(EnvMap)
-
-	gitEnv, err := ParseProjectEnvContent(gitContent, contextEnv)
+func BuildEffectiveEnvContent(gitContent, overrideContent string, lookup EnvMap) (string, error) {
+	gitEnv, err := ParseProjectEnvContent(gitContent, lookup)
 	if err != nil {
 		return "", fmt.Errorf("parse git env content: %w", err)
 	}
+	contextEnv := make(EnvMap)
+	maps.Copy(contextEnv, lookup)
 	maps.Copy(contextEnv, gitEnv)
 
 	overrideEnv, err := ParseProjectEnvContent(overrideContent, contextEnv)
@@ -425,8 +426,8 @@ func BuildEffectiveEnvContent(gitContent, overrideContent string) (string, error
 		return concatenated, nil
 	}
 
-	candidateEnv, candidateErr := ParseProjectEnvContent(candidate, make(EnvMap))
-	expectedEnv, expectedErr := ParseProjectEnvContent(concatenated, make(EnvMap))
+	candidateEnv, candidateErr := ParseProjectEnvContent(candidate, lookup)
+	expectedEnv, expectedErr := ParseProjectEnvContent(concatenated, lookup)
 	if candidateErr == nil && expectedErr == nil && maps.Equal(candidateEnv, expectedEnv) {
 		return candidate, nil
 	}
@@ -653,7 +654,7 @@ func ReadProjectEnvState(ctx context.Context, projectPath string) (ProjectEnvSta
 		state.EditableContent = overrideContent
 
 		if !hasEffective {
-			mergedContent, mergeErr := BuildEffectiveEnvContent(gitContent, overrideContent)
+			mergedContent, mergeErr := BuildEffectiveEnvContent(gitContent, overrideContent, nil)
 			if mergeErr != nil {
 				return ProjectEnvState{}, mergeErr
 			}
@@ -858,31 +859,58 @@ func resolveComposeFileSelection(ctx context.Context, workdir string, env EnvMap
 
 	files := make([]string, 0, len(entries))
 	for i, entry := range entries {
-		if filepath.IsAbs(entry) {
-			return nil, common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q must be relative to the project directory", entry))
+		var resolved string
+		var resErr error
+		if i == 0 {
+			resolved, resErr = resolveFirstComposeFilePath(absWorkdir, entry)
+		} else {
+			resolved, resErr = resolveComposeFilePath(absWorkdir, entry)
 		}
-
-		resolved, resErr := ResolvePathWithinDir(absWorkdir, entry)
 		if resErr != nil {
-			return nil, common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q: %w", entry, resErr))
+			return nil, resErr
 		}
-
-		if i == 0 && filepath.Dir(resolved) != absWorkdir {
-			return nil, common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("the first COMPOSE_FILE entry %q must be in the project directory", entry))
-		}
-
-		info, statErr := acfs.Host{}.Stat(ctx, resolved, acfstypes.StatOptions{FollowFinal: true})
-		if statErr != nil {
-			return nil, common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q: %w", entry, statErr))
-		}
-		if info.IsDirectory {
-			return nil, common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q is a directory", entry))
+		if statErr := statComposeFileEntry(ctx, resolved, entry); statErr != nil {
+			return nil, statErr
 		}
 
 		files = append(files, resolved)
 	}
 
 	return files, nil
+}
+
+func resolveComposeFilePath(absWorkdir, entry string) (string, error) {
+	if filepath.IsAbs(entry) {
+		return "", common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q must be relative to the project directory", entry))
+	}
+
+	resolved, err := ResolvePathWithinDir(absWorkdir, entry)
+	if err != nil {
+		return "", common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q: %w", entry, err))
+	}
+	return resolved, nil
+}
+
+func resolveFirstComposeFilePath(absWorkdir, entry string) (string, error) {
+	resolved, err := resolveComposeFilePath(absWorkdir, entry)
+	if err != nil {
+		return "", err
+	}
+	if resolved == absWorkdir || filepath.Dir(resolved) != absWorkdir {
+		return "", common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("the first COMPOSE_FILE entry %q must be in the project directory", entry))
+	}
+	return resolved, nil
+}
+
+func statComposeFileEntry(ctx context.Context, resolved, entry string) error {
+	info, err := acfs.Host{}.Stat(ctx, resolved, acfstypes.StatOptions{FollowFinal: true})
+	if err != nil {
+		return common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q: %w", entry, err))
+	}
+	if info.IsDirectory {
+		return common.Classify(common.ErrComposeFileEnvInvalid, fmt.Errorf("COMPOSE_FILE entry %q is a directory", entry))
+	}
+	return nil
 }
 
 func mergeComposeEnvFiles(ctx context.Context, workdir string, envMap EnvMap, parse func(ctx context.Context, path string, contextEnv EnvMap) (EnvMap, error), onMerged func(values EnvMap)) {

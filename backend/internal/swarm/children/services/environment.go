@@ -6,19 +6,22 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/moby/moby/api/types/swarm"
-	"github.com/moby/moby/client"
+	mobySwarm "github.com/moby/moby/api/types/swarm"
+	mobyClient "github.com/moby/moby/client"
+
+	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 )
 
-func (s *Service) restoreManagedEnvironment(ctx context.Context, serviceID string, spec *swarm.ServiceSpec) error {
+func (s *Service) restoreManagedEnvironment(ctx context.Context, serviceID string, spec *mobySwarm.ServiceSpec) error {
 	config := spec.TaskTemplate.ContainerSpec
 	if config == nil || !slices.ContainsFunc(config.Env, func(entry string) bool { _, value, _ := strings.Cut(entry, "="); return value == "[REDACTED]" }) {
 		return nil
 	}
 	current, err := s.docker.Call(
 		ctx,
-		func(ctx context.Context, c *client.Client) (client.ServiceInspectResult, error) {
-			return c.ServiceInspect(ctx, serviceID, client.ServiceInspectOptions{})
+		dockerInternal.TimeoutSwarm,
+		func(ctx context.Context, c *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
+			return c.ServiceInspect(ctx, serviceID, mobyClient.ServiceInspectOptions{})
 		},
 	)
 	if err != nil {

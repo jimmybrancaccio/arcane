@@ -10,6 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 
 	"getarcane.dev/arcane/v3/internal/auth"
+	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/middleware"
 	"getarcane.dev/arcane/v3/internal/session"
 	"getarcane.dev/arcane/v3/internal/user"
@@ -312,11 +313,7 @@ func (h *PasskeyHandler) GetCapabilities(ctx context.Context, _ *struct{}) (*han
 	if err != nil {
 		return nil, err
 	}
-	oidcEnabled, err := h.authService.IsOidcEnabled(ctx)
-	if err != nil {
-		return nil, huma.Error500InternalServerError("failed to check OIDC status")
-	}
-	capabilities, err := h.passkeyService.GetCapabilities(ctx, userModel.ID, oidcEnabled)
+	capabilities, err := h.passkeyService.GetCapabilities(ctx, userModel.ID, h.authService.IsOidcEnabled())
 	if err != nil {
 		return nil, passkeyHTTPError(err)
 	}
@@ -380,16 +377,12 @@ func (h *PasskeyHandler) DeletePasskey(ctx context.Context, input *DeletePasskey
 	if err != nil {
 		return nil, err
 	}
-	oidcEnabled, err := h.authService.IsOidcEnabled(ctx)
-	if err != nil {
-		return nil, huma.Error500InternalServerError("failed to check OIDC status")
-	}
 	if deletePasskeyErr := h.passkeyService.DeletePasskey(ctx, DeletePasskeyRequest{
 		UserID:              userModel.ID,
 		PasskeyID:           input.ID,
 		SessionID:           sessionID,
 		StepUpToken:         input.StepUpToken,
-		OidcFallbackAllowed: oidcEnabled,
+		OidcFallbackAllowed: h.authService.IsOidcEnabled(),
 	}); deletePasskeyErr != nil {
 		return nil, passkeyHTTPError(deletePasskeyErr)
 	}
@@ -567,6 +560,8 @@ func passkeyHTTPError(err error) error {
 		return huma.Error409Conflict("passkey MFA is not enabled")
 	case errors.Is(err, ErrPasskeyCeremony), errors.Is(err, ErrPasskeyTransaction), errors.Is(err, ErrPasskeyResponse):
 		return huma.Error400BadRequest("invalid or expired passkey authentication attempt")
+	case errors.Is(err, common.ErrUserDisabled):
+		return handlerutil.APIError(err)
 	default:
 		return huma.Error500InternalServerError("passkey authentication failed")
 	}

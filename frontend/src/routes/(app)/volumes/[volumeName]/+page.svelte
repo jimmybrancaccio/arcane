@@ -27,6 +27,7 @@
 	import { Spinner } from '#lib/components/ui/spinner/index.js';
 	import WorkspaceFileTreePanel from '#lib/components/workspace-file-tree-panel.svelte';
 	import { useEnvironmentSettings } from '#lib/hooks/use-environment-settings.svelte.js';
+	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import { useWorkspaceFolders } from '#lib/hooks/use-workspace-folders.svelte.js';
 	import {
@@ -57,6 +58,7 @@
 	import { tryCatch } from '#lib/utils/try-catch.js';
 	import {
 		buildWorkspaceMultipartUpdate,
+		isWorkspaceEntryLocked,
 		isWorkspaceFileSelectionUnder,
 		joinWorkspaceFilePath,
 		remapSelectedWorkspaceFileKey,
@@ -155,17 +157,13 @@
 
 	const visibleWorkspaceFiles = $derived.by(() =>
 		workspaceFolders.displayFiles.map((file) => {
-			const modeType = file.mode?.[0];
 			const metadata = workspaceFileMetadata[file.relativePath];
-			const editable = metadata?.editable ?? file.editable;
-			return {
+			const entry = {
 				...file,
-				editable,
-				readOnlyReason: metadata?.readOnlyReason ?? file.readOnlyReason,
-				locked:
-					!file.isDirectory &&
-					(editable === false || file.isSymlink === true || (!!modeType && modeType !== '-' && modeType !== 'd'))
+				editable: metadata?.editable ?? file.editable,
+				readOnlyReason: metadata?.readOnlyReason ?? file.readOnlyReason
 			};
+			return { ...entry, locked: isWorkspaceEntryLocked(entry) };
 		})
 	);
 	const workspaceFilePaths = $derived.by(() => new Set(visibleWorkspaceFiles.map((file) => file.relativePath)));
@@ -175,6 +173,7 @@
 		)
 	);
 	const hasWorkspaceChanges = $derived(workspaceFileChanges.length > 0 || changedWorkspaceTextPaths.length > 0);
+	const leaveGuard = useUnsavedChangesGuard(() => hasWorkspaceChanges);
 	const canSaveWorkspace = $derived(
 		hasWorkspaceChanges &&
 			!isLoading.save &&
@@ -760,7 +759,7 @@
 	}
 
 	function formatWorkspaceBackupLabel(backup: VolumeBackupEntry): string {
-		return `${backup.id} · ${bytes.format(backup.size, { unitSeparator: ' ' }) ?? '-'}`;
+		return `${backup.id} · ${bytes.format(backup.size) ?? '-'}`;
 	}
 
 	async function downloadVolumeWorkspaceFile(relativePath: string) {
@@ -800,7 +799,9 @@
 						setLoadingState: (value) => (isLoading.remove = value),
 						onSuccess: async (data) => {
 							toast.success(m.volumes_remove_success({ name: safeName }), activityToastOptions(extractActivityId(data)));
-							goto(resolve('/(app)/volumes'));
+							if (leaveGuard.allowLeave()) {
+								goto(resolve('/(app)/volumes'));
+							}
 						}
 					});
 				}
@@ -920,7 +921,7 @@
 				</Card.Header>
 				<Card.Content>
 					<div class="flex flex-col gap-2 text-sm text-muted-foreground">
-						<p>{m.common_size()}: {bytes.format(selectedWorkspaceMetadata.size, { unitSeparator: ' ' })}</p>
+						<p>{m.common_size()}: {bytes.format(selectedWorkspaceMetadata.size)}</p>
 						{#if selectedWorkspaceMetadata.mimeType}<p>
 								{m.common_type()}: {selectedWorkspaceMetadata.mimeType}
 							</p>{/if}

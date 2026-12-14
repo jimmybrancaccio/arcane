@@ -22,6 +22,7 @@
 	const queryClient = useQueryClient();
 
 	const pageState = new ResourceListPageState(untrack(() => data.containerRequestOptions));
+	let containerTable: { retryHostnames(): Promise<void> } | undefined = $state();
 	let groupByProject = $state(false);
 	let hasSeenEnvironmentSync = $state(false);
 	let isApplyingUpdates = $state(false);
@@ -52,6 +53,10 @@
 	const containers = $derived(containersQuery.data?.value ?? data.containers);
 	const resourcesReady = $derived(containersQuery.data?.envId === pageState.scope);
 	const isRefreshing = $derived(containersQuery.isFetching && !containersQuery.isPending);
+
+	async function refreshContainers() {
+		await Promise.all([containersQuery.refetch(), containerTable?.retryHostnames()]);
+	}
 
 	function handleEnvironmentChange() {
 		if (!hasSeenEnvironmentSync) {
@@ -106,12 +111,31 @@
 			placement: 'secondary',
 			iconOnly: true,
 			label: m.common_refresh(),
-			onclick: () => containersQuery.refetch(),
+			onclick: refreshContainers,
 			loading: isRefreshing,
 			disabled: isRefreshing
 		});
 		return buttons;
 	});
+
+	function statusFilterCard(status: string): Pick<StatCardConfig, 'onclick' | 'active'> {
+		const active = [pageState.requestOptions.filters?.['status']].flat().join() === status;
+		return {
+			active,
+			onclick: () => {
+				const { status: _, ...filters } = pageState.requestOptions.filters ?? {};
+				pageState.selectedIds = [];
+				pageState.requestOptions = {
+					...pageState.requestOptions,
+					filters: active ? filters : { ...filters, status: [status] },
+					pagination: {
+						page: 1,
+						limit: pageState.requestOptions.pagination?.limit ?? containers.pagination?.itemsPerPage ?? 20
+					}
+				};
+			}
+		};
+	}
 
 	const statCards: StatCardConfig[] = $derived([
 		{
@@ -124,13 +148,15 @@
 			title: m.common_running(),
 			value: containerStatusCounts.runningContainers,
 			icon: ContainersIcon,
-			iconColor: 'text-success'
+			iconColor: 'text-success',
+			...statusFilterCard('running')
 		},
 		{
 			title: m.common_stopped(),
 			value: containerStatusCounts.stoppedContainers,
 			icon: ContainersIcon,
-			iconColor: 'text-destructive'
+			iconColor: 'text-destructive',
+			...statusFilterCard('stopped')
 		}
 	]);
 </script>
@@ -139,17 +165,18 @@
 	<ContainerEnvironmentSync onActivate={handleEnvironmentChange} />
 {/key}
 
-<ResourcePageLayout title={m.containers()} subtitle={m.containers_subtitle()} {actionButtons} {statCards}>
+<ResourcePageLayout title={m.containers()} {actionButtons} {statCards}>
 	{#snippet mainContent()}
 		{#if resourcesReady}
 			<ContainerTable
+				bind:this={containerTable}
 				scope={pageState.scope}
 				{containers}
 				bind:selectedIds={pageState.selectedIds}
 				bind:requestOptions={pageState.requestOptions}
 				bind:groupByProject
 				loading={containersQuery.isPlaceholderData}
-				onRetry={() => containersQuery.refetch()}
+				onRetry={refreshContainers}
 				refreshError={containersQuery.error}
 			/>
 		{/if}

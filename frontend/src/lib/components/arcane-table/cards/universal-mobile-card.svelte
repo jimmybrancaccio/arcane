@@ -7,6 +7,7 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import type { IconType } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
+	import { environmentStore } from '#lib/stores/environment.store.svelte.js';
 	import { cn } from '#lib/utils.js';
 	import { rowKey } from '#lib/utils/environments.js';
 
@@ -38,7 +39,7 @@
 		icon?: IconType;
 		iconVariant?: IconVariant;
 		badgeVariant?: BadgeVariant;
-		component?: Snippet<[value: any]>;
+		component?: Snippet<[value: never]>;
 		layout?: 'inline' | 'stacked';
 		show?: boolean;
 	}
@@ -97,6 +98,9 @@
 	);
 
 	const environmentId = $derived((item as { environmentId?: string }).environmentId);
+	const showEnvironmentContext = $derived(
+		!!environmentId && (environmentStore.shown.length > 1 || !environmentStore.shown.some((env) => env.id === environmentId))
+	);
 	const visibleFields = $derived(fields.filter((f) => f.show !== false));
 	const subtitleValue = $derived(subtitle?.(item));
 	const footerValue = $derived(footer?.getValue(item));
@@ -114,7 +118,7 @@
 	{:else if field.type === 'mono'}
 		<span class="truncate font-mono text-xs">{value}</span>
 	{:else if field.type === 'component' && field.component}
-		{@render field.component(value)}
+		{@render field.component(value as never)}
 	{:else}
 		<span class="min-w-0 truncate">{value}</span>
 	{/if}
@@ -234,7 +238,7 @@
 		onclick={onclick ? () => onclick(item) : undefined}
 		class={hrefValue ? 'stretched-link-host' : undefined}
 		title={cardTitle}
-		context={environmentId ? cardContext : undefined}
+		context={showEnvironmentContext ? cardContext : undefined}
 		actions={rowActions || expander ? cardActions : undefined}
 		badges={resolvedBadges.length > 0 ? cardBadges : undefined}
 		fields={hasFields ? cardFields : undefined}

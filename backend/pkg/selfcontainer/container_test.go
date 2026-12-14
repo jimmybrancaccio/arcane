@@ -7,9 +7,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/moby/moby/client"
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyNetwork "github.com/moby/moby/api/types/network"
+	mobyClient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"kit.getarcane.app/updater/labels"
 )
 
 func TestCurrentContainerInspectTarget(t *testing.T) {
@@ -97,15 +101,82 @@ func TestInspectCurrentArcaneContainer_KeepsUnlabeledHitOverUnrelatedLabeledInst
 	assert.Equal(t, "custom123", got.ID)
 }
 
-func newTestDockerClient(t *testing.T, handler http.HandlerFunc) *client.Client {
+func TestRunningInContainerSignals(t *testing.T) {
+	const fullID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	noEnv := func(string) string { return "" }
+	noPath := func(string) bool { return false }
+	noID := func() (string, error) { return "", errors.New("no container ID found") }
+
+	assert.False(t, runningInContainer(noEnv, noPath, noID))
+	assert.True(t, runningInContainer(func(k string) string {
+		if k == "ARCANE_IN_CONTAINER" {
+			return "true"
+		}
+		return ""
+	}, noPath, noID))
+	assert.True(t, runningInContainer(noEnv, func(p string) bool { return p == "/.dockerenv" }, noID))
+	assert.True(t, runningInContainer(noEnv, func(p string) bool { return p == "/run/.containerenv" }, noID))
+	assert.True(t, runningInContainer(noEnv, noPath, func() (string, error) { return fullID, nil }))
+}
+
+func TestFindArcaneContainerIDByLabel_DistinguishesAgentAndManager(t *testing.T) {
+	dockerClient := newTestDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			filters := r.URL.Query().Get("filters")
+			switch {
+			case strings.Contains(filters, labels.LabelArcaneAgent+"=true"):
+				_, _ = w.Write([]byte(`[{"Id":"agent123","Names":["/arcane-pod-agent"],"State":"running","Labels":{"com.getarcaneapp.arcane.agent":"true"}}]`))
+			case strings.Contains(filters, labels.LabelArcane+"=true"):
+				_, _ = w.Write([]byte(`[` +
+					`{"Id":"upgraded-agent","Names":["/arcane-agent-upgraded"],"State":"running","Labels":{"com.getarcaneapp.arcane":"true","com.getarcaneapp.arcane.agent":"true"}},` +
+					`{"Id":"manager456","Names":["/arcane"],"State":"running","Labels":{"com.getarcaneapp.arcane":"true"}}` +
+					`]`))
+			default:
+				_, _ = w.Write([]byte(`[]`))
+			}
+		case strings.HasSuffix(r.URL.Path, "/containers/agent123/json"):
+			_, _ = w.Write([]byte(`{"Id":"agent123","Name":"/arcane-pod-agent","State":{"Running":true},"Config":{"Labels":{"com.getarcaneapp.arcane.agent":"true"}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	t.Setenv("ARCANE_AGENT", "true")
+	assert.Equal(t, "agent123", FindArcaneContainerIDByLabel(t.Context(), dockerClient))
+
+	t.Setenv("ARCANE_AGENT", `"t"`)
+	assert.Equal(t, "agent123", FindArcaneContainerIDByLabel(t.Context(), dockerClient))
+
+	got, err := InspectCurrentArcaneContainer(t.Context(), dockerClient)
+	require.NoError(t, err)
+	assert.Equal(t, "agent123", got.ID)
+
+	t.Setenv("ARCANE_AGENT", "false")
+	assert.Equal(t, "manager456", FindArcaneContainerIDByLabel(t.Context(), dockerClient))
+}
+
+func TestAttachedNetworkMode(t *testing.T) {
+	attached := map[string]*mobyNetwork.EndpointSettings{"arcane-proxy": {}, "frontend": {}}
+
+	assert.Equal(t, mobyContainer.NetworkMode("frontend"), AttachedNetworkMode("frontend", attached))
+	assert.Empty(t, AttachedNetworkMode("bridge", attached))
+	assert.Empty(t, AttachedNetworkMode("default", attached))
+	assert.Equal(t, mobyContainer.NetworkMode("container:vpn"), AttachedNetworkMode("container:vpn", attached))
+	assert.Equal(t, mobyContainer.NetworkMode("bridge"), AttachedNetworkMode("bridge", nil))
+}
+
+func newTestDockerClient(t *testing.T, handler http.HandlerFunc) *mobyClient.Client {
 	t.Helper()
 
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 
-	dockerClient, err := client.New(
-		client.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
-		client.WithAPIVersion("1.41"),
+	dockerClient, err := mobyClient.New(
+		mobyClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
+		mobyClient.WithAPIVersion("1.41"),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = dockerClient.Close() })

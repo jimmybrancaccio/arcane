@@ -26,7 +26,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
-	"kit.getarcane.app"
+	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -47,6 +47,7 @@ type (
 const (
 	TunnelStaleTimeout       = 2 * time.Minute
 	tunnelStaleSweepInterval = time.Minute
+	errAgentTokenRequired    = "agent token required"
 )
 
 var observeAgentsOnce sync.Once
@@ -103,6 +104,9 @@ func (s *TunnelServer) GRPCServerOptions() []grpc.ServerOption {
 		ctx := ss.Context()
 		md, _ := metadata.FromIncomingContext(ctx)
 		token, _ := agentToken(md.Get)
+		if token == "" {
+			return status.Error(codes.Unauthenticated, errAgentTokenRequired)
+		}
 		envID, err := s.resolveEnvironment(ctx, token)
 		if err != nil {
 			return status.Error(codes.Unauthenticated, "invalid agent token")
@@ -120,6 +124,7 @@ func (s *TunnelServer) GRPCServerOptions() []grpc.ServerOption {
 			ctx: context.WithValue(ctx, streamIdentityKey{}, streamIdentity{
 				environmentID: envID,
 				securityMode:  kit.Ternary(hasVerifiedPeerCertificate(state), "mtls", "token"),
+				currentCA:     s.presentsCurrentCA(state),
 			}),
 		})
 	}
@@ -171,6 +176,8 @@ func (s *TunnelServer) HandleConnect(c *echo.Context) error {
 	}
 
 	tunnelConn := NewWebSocketTunnelConn(conn)
+	// Unauthenticated peers only get to send a small register message.
+	conn.SetReadLimit(maxWebSocketRegisterMessageSize)
 	reject := func(reason string) error {
 		if reason != "" {
 			_ = tunnelConn.Send(&TunnelMessage{Type: MessageTypeRegisterResponse, Error: reason})
@@ -194,7 +201,7 @@ func (s *TunnelServer) HandleConnect(c *echo.Context) error {
 	token := cmp.Or(headerToken, strings.TrimSpace(registerMsg.AgentToken))
 	if token == "" {
 		slog.WarnContext(ctx, "Agent tunnel connection attempt without token")
-		return reject("agent token required")
+		return reject(errAgentTokenRequired)
 	}
 
 	envID, err := s.resolveEnvironment(ctx, token)
@@ -206,11 +213,13 @@ func (s *TunnelServer) HandleConnect(c *echo.Context) error {
 		slog.WarnContext(ctx, "Rejected websocket agent tunnel with mismatched client certificate", "environmentId", envID, "error", identityErr)
 		return reject("client certificate does not match environment")
 	}
+	conn.SetReadLimit(maxWebSocketTunnelMessageSize)
 
 	s.manageConnectedTunnel(ctx, registerMsg, AgentTunnelConfig{
 		Conn:          tunnelConn,
 		EnvironmentID: envID,
 		SecurityMode:  kit.Ternary(hasVerifiedPeerCertificate(req.TLS), "mtls", "token"),
+		currentCA:     s.presentsCurrentCA(req.TLS),
 		RemoteAddr:    c.RealIP(),
 	})
 	return nil
@@ -241,6 +250,7 @@ func (s *TunnelServer) Connect(stream grpc.BidiStreamingServer[tunnelpb.AgentMes
 		Conn:          NewGRPCManagerTunnelConn(stream),
 		EnvironmentID: identity.environmentID,
 		SecurityMode:  identity.securityMode,
+		currentCA:     identity.currentCA,
 		RemoteAddr:    grpcPeerHost(ctx),
 	})
 	return nil
@@ -264,7 +274,7 @@ func (s *TunnelServer) resolveEnvironment(ctx context.Context, token string) (st
 	}
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return "", errors.New("agent token required")
+		return "", errors.New(errAgentTokenRequired)
 	}
 	return s.resolver(ctx, token)
 }
@@ -290,6 +300,7 @@ func (s *TunnelServer) manageConnectedTunnel(ctx context.Context, registerMsg *T
 		EnvironmentID: cfg.EnvironmentID,
 		AgentInstance: strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(registerMsg.AgentInstance), "\n", ""), "\r", ""),
 		SecurityMode:  cfg.SecurityMode,
+		currentCA:     cfg.currentCA,
 		RemoteAddr:    cfg.RemoteAddr,
 		Capabilities:  registerMsg.Capabilities,
 	})
@@ -310,16 +321,18 @@ func (s *TunnelServer) manageConnectedTunnel(ctx context.Context, registerMsg *T
 func (s *TunnelServer) serveConnectedTunnel(ctx context.Context, tunnel *AgentTunnel) error {
 	callbackCtx := context.WithoutCancel(ctx)
 	envID := tunnel.EnvironmentID
+	reject := func(reason string) {
+		_ = tunnel.Conn.Send(&TunnelMessage{Type: MessageTypeRegisterResponse, EnvironmentID: envID, Error: reason})
+		_ = tunnel.CloseWithReason(reason)
+	}
 	if !slices.Contains(tunnel.Capabilities, tunnelCapabilityMux) {
 		slog.WarnContext(ctx, "Rejected agent without multiplexed data plane support", "environmentId", envID, "agentInstanceId", tunnel.AgentInstance)
-		_ = tunnel.Conn.Send(&TunnelMessage{Type: MessageTypeRegisterResponse, EnvironmentID: envID, Error: errAgentMuxRequired.Error()})
-		_ = tunnel.CloseWithReason(errAgentMuxRequired.Error())
+		reject(errAgentMuxRequired.Error())
 		return errAgentMuxRequired
 	}
 	if !slices.Contains(tunnel.Capabilities, TunnelCapabilityForwardedPermissions) {
 		slog.WarnContext(ctx, "Rejected agent older than Arcane v3", "environmentId", envID, "agentInstanceId", tunnel.AgentInstance)
-		_ = tunnel.Conn.Send(&TunnelMessage{Type: MessageTypeRegisterResponse, EnvironmentID: envID, Error: errAgentV3Required.Error()})
-		_ = tunnel.CloseWithReason(errAgentV3Required.Error())
+		reject(errAgentV3Required.Error())
 		return errAgentV3Required
 	}
 
@@ -331,9 +344,12 @@ func (s *TunnelServer) serveConnectedTunnel(ctx context.Context, tunnel *AgentTu
 	}
 	if !registration.Accepted {
 		slog.WarnContext(ctx, "Rejected duplicate agent session", "environmentId", envID, "agentInstanceId", tunnel.AgentInstance, "reason", registration.Reason)
-		_ = tunnel.Conn.Send(&TunnelMessage{Type: MessageTypeRegisterResponse, EnvironmentID: envID, Error: registration.Reason})
-		_ = tunnel.CloseWithReason(registration.Reason)
+		reject(registration.Reason)
 		return errors.New(registration.Reason)
+	}
+	// Only an accepted tunnel proves the new certificate is in use; a rejected replacement must not lock out the legacy agent.
+	if tunnel.currentCA {
+		s.MTLS.migrated.Store(generatedAssetNameSanitizer.ReplaceAllString(strings.TrimSpace(envID), "_"), true)
 	}
 
 	defer func() {
@@ -355,7 +371,6 @@ func (s *TunnelServer) serveConnectedTunnel(ctx context.Context, tunnel *AgentTu
 		Capabilities: kit.Ternary(slices.Contains(tunnel.Capabilities, tunnelCapabilityReadinessLease),
 			[]string{tunnelCapabilityMuxGrant, tunnelCapabilityReadinessLease},
 			[]string{tunnelCapabilityMuxGrant}),
-		DrainPrevious: registration.DrainPrevious,
 	}); sendErr != nil {
 		slog.WarnContext(ctx, "Failed to send register response", "environmentId", envID, "error", sendErr)
 		_ = tunnel.CloseWithReason("")
@@ -424,5 +439,19 @@ func (s *TunnelServer) requireCertificateIdentity(state *tls.ConnectionState, en
 	if !certificateHasURISAN(state.VerifiedChains[0][0], expected) {
 		return fmt.Errorf("verified agent mTLS client certificate does not match environment %s", strings.TrimSpace(envID))
 	}
+	// The legacy CA stays in the pool until restart, so a superseded legacy cert is refused per environment here.
+	if _, migrated := s.MTLS.migrated.Load(safeEnvID); migrated && !s.presentsCurrentCA(state) {
+		return fmt.Errorf("agent mTLS client certificate for environment %s was issued by the retired legacy CA", strings.TrimSpace(envID))
+	}
 	return nil
+}
+
+// presentsCurrentCA reports a verified client certificate that does not chain to the still-trusted legacy CA.
+func (s *TunnelServer) presentsCurrentCA(state *tls.ConnectionState) bool {
+	if s.MTLS.Mode == MTLSModeDisabled || !hasVerifiedPeerCertificate(state) {
+		return false
+	}
+	legacy := s.MTLS.legacyCA.Load()
+	chain := state.VerifiedChains[0]
+	return legacy != nil && !chain[len(chain)-1].Equal(legacy)
 }

@@ -15,6 +15,7 @@
 	import CodePanel from '#lib/components/code-panel.svelte';
 	import ComposeFileEditorPanel from '#lib/components/compose-file-editor-panel.svelte';
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.js';
+	import ProjectExportDialog from '#lib/components/dialogs/project-export-dialog.svelte';
 	import ProjectTransferDialog, { projectTransferTargets } from '#lib/components/dialogs/project-transfer-dialog.svelte';
 	import EditorTabStrip from '#lib/components/editor-tab-strip.svelte';
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
@@ -32,6 +33,7 @@
 	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import WorkspaceFileTreePanel from '#lib/components/workspace-file-tree-panel.svelte';
 	import { useEnvironmentSettings } from '#lib/hooks/use-environment-settings.svelte.js';
+	import { useUnsavedChangesGuard } from '#lib/hooks/use-unsaved-changes-guard.svelte.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
 	import { useWorkspaceFolders } from '#lib/hooks/use-workspace-folders.svelte.js';
 	import {
@@ -52,7 +54,9 @@
 		SearchIcon,
 		ResetIcon,
 		GitBranchIcon,
-		FolderMoveIcon
+		BackupIcon,
+		FolderMoveIcon,
+		DownloadIcon
 	} from '#lib/icons/index.js';
 	import { RefreshIcon } from '#lib/icons/index.js';
 	import TabbedPageLayout from '#lib/layouts/tabbed-page-layout.svelte';
@@ -77,6 +81,7 @@
 	import { extractApiErrorMessage, handleApiResultWithCallbacks } from '#lib/utils/api.js';
 	import { hasPermission } from '#lib/utils/auth.js';
 	import {
+		composeMayRenameManagedVolumes,
 		composeTreeSplitProps,
 		extractComposeYamlName,
 		projectEditorLayoutPreference,
@@ -96,6 +101,7 @@
 	import { summarizeUpdateCheckResult } from '#lib/utils/update-actions.js';
 	import {
 		buildWorkspaceMultipartUpdate,
+		isWorkspaceEntryLocked,
 		isWorkspaceFileSelectionUnder,
 		planWorkspaceFileMove,
 		workspaceFileBasename,
@@ -111,6 +117,7 @@
 	} from '#lib/utils/workspace-files.js';
 
 	import EditableName from '../components/editable-name.svelte';
+	import ProjectBackupsPanel from '../components/project-backups-panel.svelte';
 	import ProjectJobsPanel from '../components/project-jobs-panel.svelte';
 	import ProjectsLogsPanel from '../components/project-logs-panel.svelte';
 	import ProjectServicesPanel from '../components/project-services-panel.svelte';
@@ -121,7 +128,7 @@
 	} from '../components/project-workspace-utils';
 
 	let { data } = $props();
-	let projectId = $derived(data.projectId);
+	const { envId, projectId, project: initialProject } = untrack(() => data);
 	const queryClient = useQueryClient();
 
 	const isLoading = $state({
@@ -138,11 +145,11 @@
 		archiving: false
 	});
 
-	const envId = $derived(data.envId);
 	const canUpdateProject = $derived(hasPermission('projects:update', envId));
 	const canArchiveProject = $derived(hasPermission('projects:archive', envId));
 	const canViewProjectLogs = $derived(hasPermission('projects:logs', envId));
 	let transferOpen = $state(false);
+	let exportOpen = $state(false);
 
 	let includeFilesState = $state<Record<string, string>>({});
 	let loadedIncludeFileContents = $state<Record<string, string>>({});
@@ -162,7 +169,7 @@
 
 	const detailQuery = createQuery(() => ({
 		...projectDetailQuery(envId, projectId),
-		initialData: data.project,
+		initialData: initialProject,
 		refetchOnMount: (query) => query.state.isInvalidated
 	}));
 	const tagsQuery = createQuery(() => projectTagsQuery(envId, [{ id: envId, name: environmentName(envId) }]));
@@ -197,7 +204,7 @@
 	});
 
 	const lifecycleSyncQuery = createQuery(() => {
-		const syncId = data.project?.gitOpsManagedBy;
+		const syncId = detailQuery.data.gitOpsManagedBy;
 		return {
 			...gitOpsSyncDetailQuery(envId, syncId),
 			enabled: !!syncId,
@@ -223,12 +230,13 @@
 		overrideContent: z.string().optional().default('')
 	});
 
-	const initialFormData = untrack(() => ({
-		name: data.editorState.originalName,
-		composeContent: data.editorState.originalComposeContent,
-		envContent: data.editorState.originalEnvContent || '',
-		overrideContent: data.editorState.originalOverrideContent || ''
-	}));
+	const initialProjectDetail = queryClient.getQueryData<Project>(queryKeys.projects.detail(envId, projectId)) ?? initialProject;
+	const initialFormData = {
+		name: initialProjectDetail.name ?? '',
+		composeContent: initialProjectDetail.composeContent ?? '',
+		envContent: initialProjectDetail.envContent ?? '',
+		overrideContent: initialProjectDetail.overrideContent ?? ''
+	};
 
 	const form = createForm<typeof formSchema>(formSchema, initialFormData);
 	let inputs = $derived(form.inputs);
@@ -246,7 +254,7 @@
 	}
 
 	const project = $derived.by(() => {
-		const detail = detailQuery.data ?? data.project;
+		const detail = detailQuery.data ?? initialProject;
 		if (!detail) return null;
 		return withLoadedProjectIncludeContent(detail);
 	});
@@ -285,13 +293,12 @@
 	const projectWorkspaceEntries = $derived.by(() =>
 		projectWorkspaceFolders.displayFiles.map((file) => {
 			const metadata = projectWorkspaceFileMetadata[file.relativePath];
-			const editable = metadata?.editable ?? file.editable;
-			return {
+			const entry = {
 				...file,
-				editable,
-				readOnlyReason: metadata?.readOnlyReason ?? file.readOnlyReason,
-				locked: !file.isDirectory && editable === false
+				editable: metadata?.editable ?? file.editable,
+				readOnlyReason: metadata?.readOnlyReason ?? file.readOnlyReason
 			};
+			return { ...entry, locked: isWorkspaceEntryLocked(entry) };
 		})
 	);
 	const projectWorkspacePaths = $derived.by(() => new Set(projectWorkspaceEntries.map((file) => file.relativePath)));
@@ -306,6 +313,11 @@
 	// effective name without writing to form state reactively.
 	const effectiveName = $derived(composeYamlName ?? inputs.name.value);
 	const nameHasChanges = $derived(!composeYamlName && inputs.name.value !== serverName);
+	const projectHasManagedVolumes = $derived(
+		[inputs.composeContent.value, inputs.overrideContent.value, ...Object.values(includeFilesState)].some(
+			composeMayRenameManagedVolumes
+		)
+	);
 
 	const gitOwnsFiles = $derived(!!project?.gitOpsManagedBy && project.gitOpsSyncMode !== 'bidirectional');
 	const gitSyncsBothWays = $derived(!!project?.gitOpsManagedBy && project.gitOpsSyncMode === 'bidirectional');
@@ -342,6 +354,9 @@
 	let envExists = $derived(!!project?.envFileExists);
 	let envActive = $derived(envExists || envEditorRequested);
 	let canRemoveEnv = $derived(canEditEnv && !gitOwnsFiles);
+	const creatableManagedRootNames = $derived(
+		new Set([...(canEditEnv && !envActive ? ['.env'] : []), ...(canEditOverride && !overrideActive ? [overrideFileName] : [])])
+	);
 
 	const overrideWorkspaceRows = $derived.by(() => {
 		if (overrideActive) {
@@ -416,19 +431,19 @@
 		...overrideWorkspaceRows,
 		...envWorkspaceRows
 	]);
-	let archiveRequiresStopped = $derived(
+	let projectRunning = $derived(
 		!!project &&
-			!project.isArchived &&
 			(Number(project.runningCount) > 0 ||
 				project.status === 'running' ||
 				project.status === 'partially running' ||
 				project.status === 'deploying' ||
 				project.status === 'restarting')
 	);
+	let archiveRequiresStopped = $derived(!!project && !project.isArchived && projectRunning);
 
-	let autoScrollStackLogs = $state(true);
+	let autoScrollProjectLogs = $state(true);
 
-	type ProjectTab = 'secrets' | 'services' | 'compose' | 'backup' | 'logs';
+	type ProjectTab = 'secrets' | 'services' | 'compose' | 'backup' | 'backups' | 'logs';
 	let selectedTab = $state<ProjectTab>('compose');
 	let userSelectedTabProjectId: string | null = null;
 	let composeOpen = $state(true);
@@ -544,6 +559,7 @@
 		])
 	);
 	let hasChanges = $derived(nameHasChanges || dirtyFileKeys.size > 0 || projectWorkspaceChanges.length > 0);
+	const leaveGuard = useUnsavedChangesGuard(() => hasChanges);
 
 	let hasAnyErrors = $derived(
 		(composeHasChanges && (!composeValidationReady || composeHasErrors)) ||
@@ -578,13 +594,14 @@
 				icon: GitBranchIcon
 			});
 		}
+		items.push({ value: 'backups', label: m.backups(), icon: BackupIcon });
 		return items;
 	});
 
 	let nameInputRef = $state<HTMLInputElement | null>(null);
 
 	type ComposeUIPrefs = {
-		tab: 'secrets' | 'services' | 'compose' | 'backup' | 'logs';
+		tab: ProjectTab;
 		composeOpen: boolean;
 		overrideOpen: boolean;
 		envOpen: boolean;
@@ -725,17 +742,9 @@
 		};
 	}
 
-	async function syncProjectQueries(updatedProject: Project) {
-		const currentEnvId = envId;
-
-		// The save response is slim (no directory walks), so merge it into the
-		// cached detail instead of replacing it wholesale.
-		queryClient.setQueryData(
-			queryKeys.projects.detail(currentEnvId, updatedProject.id),
-			(old: Project | undefined) => ({ ...old, ...updatedProject }) as Project
-		);
-		await Promise.all(
-			listScopes([currentEnvId]).flatMap((scope) => [
+	function invalidateProjectListQueries(targetEnvId: string) {
+		return Promise.all(
+			listScopes([targetEnvId]).flatMap((scope) => [
 				queryClient.invalidateQueries({
 					queryKey: queryKeys.projects.listPrefix(scope)
 				}),
@@ -746,23 +755,25 @@
 		);
 	}
 
+	async function syncProjectQueries(updatedProject: Project) {
+		const currentEnvId = envId;
+
+		// The save response is slim (no directory walks), so merge it into the
+		// cached detail instead of replacing it wholesale.
+		queryClient.setQueryData(
+			queryKeys.projects.detail(currentEnvId, updatedProject.id),
+			(old: Project | undefined) => ({ ...old, ...updatedProject }) as Project
+		);
+		await invalidateProjectListQueries(currentEnvId);
+	}
+
 	const checkProjectUpdatesMutation = createMutation(() => ({
 		mutationKey: queryKeys.projects.detailCheckUpdates(envId, projectId),
 		mutationFn: () => projectService.checkUpdates(projectId, envId),
 		onSuccess: async (result) => {
 			const currentEnvId = envId;
 			summarizeUpdateCheckResult(result);
-			await Promise.all([
-				refreshProjectDetails(),
-				...listScopes([currentEnvId]).flatMap((scope) => [
-					queryClient.invalidateQueries({
-						queryKey: queryKeys.projects.listPrefix(scope)
-					}),
-					queryClient.invalidateQueries({
-						queryKey: queryKeys.projects.statusCounts(scope)
-					})
-				])
-			]);
+			await Promise.all([refreshProjectDetails(), invalidateProjectListQueries(currentEnvId)]);
 		},
 		onError: () => {
 			toast.error(m.containers_check_updates_failed());
@@ -800,7 +811,7 @@
 		// override defaults to collapsed to keep compose primary on load.
 		overrideOpen = cur.overrideOpen ?? false;
 		envOpen = cur.envOpen ?? defaultComposeUIPrefs.envOpen;
-		autoScrollStackLogs = cur.autoScroll ?? defaultComposeUIPrefs.autoScroll;
+		autoScrollProjectLogs = cur.autoScroll ?? defaultComposeUIPrefs.autoScroll;
 		selectedFilePreference = cur.selectedFile ?? defaultComposeUIPrefs.selectedFile ?? 'compose';
 		openTabsPreference = [selectedFilePreference];
 		if (cur.openTabs && cur.openTabs.length > 0) openTabsPreference = cur.openTabs;
@@ -824,6 +835,21 @@
 
 	afterNavigate(initializeProjectPreferences);
 
+	function confirmProjectVolumeRename(oldName: string, newName: string): Promise<boolean> {
+		return new Promise((resolve) => {
+			openConfirmDialog({
+				title: m.rename_project(),
+				message: m.rename_project_volumes_warning({ oldName, newName }),
+				confirm: {
+					label: m.rename(),
+					button: 'edit',
+					action: () => resolve(true)
+				},
+				onCancel: () => resolve(false)
+			});
+		});
+	}
+
 	async function saveProjectConfiguration(projectUpdate: Partial<Pick<ProjectUpdate, ProjectWritable>>) {
 		const updatedProject = await projectService.updateProject(projectId, projectUpdate, envId);
 		rebaseEditorDraft(updatedProject, {
@@ -845,11 +871,13 @@
 			return false;
 		}
 
-		const formValues = form.data();
-		const validated = gitOwnsFiles ? formValues : form.validate();
-		if (!validated) return false;
+		if (!gitOwnsFiles && !form.validate()) return false;
 
-		const { composeContent, envContent, overrideContent } = validated;
+		// The form trims strings, so file contents are read from the editors verbatim.
+		// Trimmed contents never match the server copy and resubmit unchanged files.
+		const composeContent = inputs.composeContent.value;
+		const envContent = inputs.envContent.value;
+		const overrideContent = inputs.overrideContent.value;
 		let editedFields: Pick<ProjectUpdate, ProjectWritable> = {
 			name: effectiveName,
 			composeContent,
@@ -868,6 +896,15 @@
 			},
 			editedFields
 		);
+		if (projectUpdate.name !== undefined && projectHasManagedVolumes) {
+			const confirmed = await confirmProjectVolumeRename(serverName, projectUpdate.name);
+			if (!confirmed) {
+				if (!composeYamlName && inputs.name.value !== serverName) {
+					inputs.name.value = serverName;
+				}
+				return false;
+			}
+		}
 		const workspaceUpdate = buildWorkspaceMultipartUpdate(
 			projectWorkspaceChanges,
 			{ ...projectWorkspaceContents, ...includeFilesState },
@@ -954,17 +991,7 @@
 				onSuccess: async () => {
 					toast.success(archiving ? m.compose_archive_success() : m.compose_unarchive_success());
 					await refreshProjectDetails();
-					const currentEnvId = envId;
-					await Promise.all(
-						listScopes([currentEnvId]).flatMap((scope) => [
-							queryClient.invalidateQueries({
-								queryKey: queryKeys.projects.listPrefix(scope)
-							}),
-							queryClient.invalidateQueries({
-								queryKey: queryKeys.projects.statusCounts(scope)
-							})
-						])
-					);
+					await invalidateProjectListQueries(envId);
 				}
 			});
 		} finally {
@@ -979,7 +1006,7 @@
 			composeOpen,
 			overrideOpen,
 			envOpen,
-			autoScroll: autoScrollStackLogs,
+			autoScroll: autoScrollProjectLogs,
 			layoutMode,
 			layoutPreference: projectEditorLayoutPreference(),
 			selectedFile,
@@ -1395,6 +1422,14 @@
 	}
 
 	async function createProjectWorkspaceFile(parentPath: string, name: string, content = '', stagedFile?: File) {
+		if (!parentPath && name === '.env' && canEditEnv && !envActive) {
+			handleAddEnv();
+			return;
+		}
+		if (!parentPath && name === overrideFileName && canEditOverride && !overrideActive) {
+			handleAddOverride();
+			return;
+		}
 		if (!(await projectWorkspaceFolders.load(parentPath))) return;
 		const relativePath = planProjectWorkspaceFileCreate(projectWorkspacePaths, parentPath, name, composeFileName);
 		if (!relativePath) return;
@@ -1702,6 +1737,16 @@
 				onclick: () => (transferOpen = true)
 			});
 		}
+		if (!project?.isDiscovered && hasPermission('projects:export', envId)) {
+			list.push({
+				id: 'export',
+				action: 'base',
+				label: m.images_export(),
+				icon: DownloadIcon,
+				group: 'manage',
+				onclick: () => (exportOpen = true)
+			});
+		}
 		list.push(
 			pinDashboardAction('pin-dashboard', m.pin_to_dashboard(), () =>
 				createDashboardWidget('resource', {
@@ -1815,7 +1860,13 @@
 										onCreateFolder={createProjectWorkspaceFolder}
 										onUpload={uploadProjectWorkspaceFiles}
 										onDownload={downloadProjectWorkspaceFile}
-										validateName={(name, parentPath) => validateProjectWorkspaceFileName(name, parentPath, composeFileName)}
+										validateName={(name, parentPath, mode) =>
+											validateProjectWorkspaceFileName(
+												name,
+												parentPath,
+												composeFileName,
+												mode === 'create_file' ? creatableManagedRootNames : undefined
+											)}
 										onRename={renameProjectWorkspaceFile}
 										onMove={moveProjectWorkspaceFile}
 										onDelete={deleteProjectWorkspaceFile}
@@ -2101,7 +2152,7 @@
 						{#snippet second()}
 							<div class="flex h-full min-h-0 flex-col overflow-hidden">
 								{#key project.id}
-									<ProjectsLogsPanel projectId={project.id} environmentId={envId} bind:autoScroll={autoScrollStackLogs} />
+									<ProjectsLogsPanel projectId={project.id} environmentId={envId} bind:autoScroll={autoScrollProjectLogs} />
 								{/key}
 							</div>
 						{/snippet}
@@ -2120,7 +2171,7 @@
 	{@const includeFile = project?.includeFiles?.find((f) => f.relativePath === selectedIncludeTab)}
 	{@const workspaceEntry = projectWorkspaceEntries.find((f) => f.relativePath === selectedIncludeTab)}
 	{@const dirFile = !includeFile ? workspaceEntry : undefined}
-	{@const sourceLocked = workspaceEntry?.locked === true}
+	{@const sourceLocked = workspaceEntry?.editable === false}
 	{#if projectWorkspaceLoadErrors[selectedIncludeTab]}
 		<div class="flex h-full min-h-0 items-center justify-center rounded-lg border px-4 text-sm text-destructive">
 			{projectWorkspaceLoadErrors[selectedIncludeTab]}
@@ -2482,7 +2533,7 @@
 
 			{#if project.urls && project.urls.length > 0}
 				<div class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
-					{#each project.urls as url (url)}
+					{#each project.urls as { url, label } (url)}
 						<a
 							class="inline-flex h-6 max-w-40 min-w-0 items-center gap-1.5 rounded-lg border border-info/20 bg-background/70 px-2.5 text-xs font-semibold ring-offset-background transition-colors hover:border-info/40 hover:bg-info/10 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none sm:max-w-56 md:max-w-72 dark:bg-info/20 dark:hover:bg-info/30"
 							href={toSafeHref(url)}
@@ -2491,7 +2542,7 @@
 							title={url}
 						>
 							<GlobeIcon class="size-3 text-info" />
-							<span class="truncate">{formatUrlLabel(url)}</span>
+							<span class="truncate">{label || formatUrlLabel(url)}</span>
 						</a>
 					{/each}
 				</div>
@@ -2573,6 +2624,7 @@
 				extraActions={projectExtraActions}
 				hasUnsavedChanges={hasChanges}
 				onSaveChanges={handleSaveChanges}
+				onBeforeRemoveNavigate={() => leaveGuard.allowLeave()}
 			/>
 		{/snippet}
 
@@ -2590,6 +2642,24 @@
 			{@render projectComposeTab(project)}
 
 			{@render projectBackupTab(project)}
+
+			<Tabs.Content value="backups" class="h-full min-h-0 overflow-y-auto">
+				<ProjectBackupsPanel
+					projectId={project.id}
+					environmentId={envId}
+					running={projectRunning}
+					onRestored={async ({ files, succeeded }) => {
+						if (!files || !succeeded) {
+							await refreshProjectDetails();
+							return;
+						}
+						await refreshProjectDetails({ forceRebaseDraft: true, preserveEditableDrafts: true, clearLoadedFileCache: true });
+						await queryClient.invalidateQueries({
+							queryKey: queryKeys.projects.workspace(envId, projectId)
+						});
+					}}
+				/>
+			</Tabs.Content>
 		{/snippet}
 	</TabbedPageLayout>
 {:else}
@@ -2619,3 +2689,4 @@
 {/if}
 
 <ProjectTransferDialog bind:open={transferOpen} {project} environmentId={envId} />
+<ProjectExportDialog bind:open={exportOpen} {project} environmentId={envId} />

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
-	import { createQuery } from '@tanstack/svelte-query';
+	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 
@@ -16,11 +16,21 @@
 	import WorkspaceFileTreePanel from '#lib/components/workspace-file-tree-panel.svelte';
 	import { useHighlightedCode } from '#lib/hooks/use-highlighted-code.svelte.js';
 	import { useUrlTab } from '#lib/hooks/use-url-tab.svelte.js';
-	import { ContainersIcon, JobsIcon, TrashIcon, EditIcon, FileTextIcon, StopIcon, PlayIcon } from '#lib/icons/index.js';
+	import {
+		ContainersIcon,
+		JobsIcon,
+		TrashIcon,
+		EditIcon,
+		FileTextIcon,
+		StopIcon,
+		PlayIcon,
+		UpdateIcon
+	} from '#lib/icons/index.js';
 	import { ResourcePageLayout, type ActionButton, type StatCardConfig } from '#lib/layouts/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { queryKeys } from '#lib/query/query-keys.js';
 	import {
+		invalidateSwarmStackLists,
 		swarmStackQuery,
 		swarmStackServiceListQuery,
 		swarmStackSourceQuery,
@@ -33,10 +43,11 @@
 
 	import SwarmServicesTable from '../../services/components/services-table.svelte';
 	import SwarmTasksTable from '../../tasks/components/tasks-table.svelte';
-	import { bringDownStack, bringUpStack } from '../stack-actions.js';
+	import { bringDownStack, bringUpStack, forceUpdateStack } from '../stack-actions.js';
 
 	let { data } = $props();
 
+	const queryClient = useQueryClient();
 	let servicesRequestOptions = $state(untrack(() => data.servicesRequestOptions));
 	let tasksRequestOptions = $state(untrack(() => data.tasksRequestOptions));
 
@@ -97,8 +108,8 @@
 		}
 	}
 	type StackTab = 'services' | 'tasks' | 'source';
-	const isLoading = $state({ refresh: false, remove: false, down: false, up: false });
-	const isMutating = $derived(isLoading.remove || isLoading.down || isLoading.up);
+	const isLoading = $state({ refresh: false, remove: false, down: false, up: false, forceUpdate: false });
+	const isMutating = $derived(isLoading.remove || isLoading.down || isLoading.up || isLoading.forceUpdate);
 
 	const stackName = $derived(stack?.name ?? data.stackName);
 	const hasLiveStack = $derived((stack?.services ?? 0) > 0);
@@ -175,6 +186,7 @@
 	}
 
 	function handleDelete() {
+		const { envId, stackName } = data;
 		openConfirmDialog({
 			title: m.common_delete_title({ resource: m.swarm_stack() }),
 			message: m.common_delete_confirm({ resource: m.swarm_stack() }),
@@ -189,6 +201,7 @@
 						setLoadingState: (v) => (isLoading.remove = v),
 						onSuccess: async () => {
 							toast.success(m.common_delete_success({ resource: `${m.swarm_stack()} "${stackName}"` }));
+							await invalidateSwarmStackLists(queryClient, envId);
 							goto(resolve('/(app)/swarm/stacks'));
 						}
 					});
@@ -230,6 +243,22 @@
 			});
 		}
 		if (hasLiveStack && canUpdateStack) {
+			buttons.push({
+				id: 'force-update',
+				action: 'update',
+				group: 'deploy',
+				label: m.force_update(),
+				icon: UpdateIcon,
+				onclick: () =>
+					forceUpdateStack({
+						name: stackName,
+						environmentId: envId,
+						setLoading: (loading) => (isLoading.forceUpdate = loading),
+						onSuccess: refresh
+					}),
+				loading: isLoading.forceUpdate,
+				disabled: isMutating
+			});
 			buttons.push({
 				id: 'down',
 				action: 'stop',
@@ -315,7 +344,7 @@
 						invalidateKey={queryKeys.swarm.stack(envId, data.stackName)}
 						bind:requestOptions={servicesRequestOptions}
 						onRetry={() => servicesQuery.refetch()}
-						persistKey={`arcane-swarm-stack-services-table-${stackName}`}
+						persistKey="arcane-swarm-stack-services-table"
 						showEnvironment={false}
 					/>
 				</Tabs.Content>
@@ -324,7 +353,7 @@
 						{tasks}
 						bind:requestOptions={tasksRequestOptions}
 						onRetry={() => tasksQuery.refetch()}
-						persistKey={`arcane-swarm-stack-tasks-table-${stackName}`}
+						persistKey="arcane-swarm-stack-tasks-table"
 						showEnvironment={false}
 					/>
 				</Tabs.Content>
