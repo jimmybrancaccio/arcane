@@ -56,6 +56,7 @@ func TestInfisicalEnvironmentPreservesUnrelatedServiceConfiguration(t *testing.T
 		case r.URL.Path == "/_ping":
 			w.Header().Set("API-Version", "1.41")
 			w.WriteHeader(http.StatusOK)
+
 		case strings.HasSuffix(r.URL.Path, "/info"):
 			assert.NoError(
 				t,

@@ -50,6 +50,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/startup"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
+	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
 
@@ -97,7 +98,7 @@ func Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load settings environment: %w", err)
 	}
-	if err = startup.ApplyRequestedRuntimeIdentity(ctx, &startup.RuntimeIdentityConfig{
+	runtimeIdentityCfg := &startup.RuntimeIdentityConfig{
 		PUID:              cfg.PUID,
 		PGID:              cfg.PGID,
 		DockerHost:        startup.ResolveDockerHost(settingsEnv.ValueOrDefault("dockerHost"), os.Stat),
@@ -105,11 +106,18 @@ func Bootstrap(ctx context.Context) error {
 		DatabaseURL:       cfg.DatabaseURL,
 		ProjectsDirectory: settingsEnv.ValueOrDefault("projectsDirectory"),
 		InContainer:       cfg.InContainer,
-	}); err != nil {
+	}
+	if err = startup.ApplyRequestedRuntimeIdentity(ctx, runtimeIdentityCfg); err != nil {
 		return fmt.Errorf("apply runtime identity: %w", err)
+	}
+	cfg.DockerConfig = runtimeIdentityCfg.DockerConfig
+	settingsEnv, err = settings.LoadEnv()
+	if err != nil {
+		return fmt.Errorf("reload settings environment: %w", err)
 	}
 
 	SetupSlogLogger(cfg, nil)
+	defer FlushLogs()
 	database.SetGormLogger(BuildGormLogger(cfg))
 	slog.InfoContext(ctx, "Arcane is starting...", "version", config.Version)
 	startup.ApplyMemoryLimit(ctx)
@@ -144,6 +152,7 @@ func Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	volumes.SetOwner(instanceID)
 	providers, err := setupTelemetry(ctx, cfg, slog.Default(), instanceID)
 	if err != nil {
 		return fmt.Errorf("setup telemetry: %w", err)

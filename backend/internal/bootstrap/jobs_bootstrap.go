@@ -75,10 +75,10 @@ type (
 		Settings  *settings.SettingsService
 		Apns      *apns.ApnsService
 
+		SecretDrift            *flow.Job `name:"secret-drift"`
 		ExpiredSessionsCleanup *scheduler.ExpiredSessionsCleanupJob
 		ApnsOutbox             *scheduler.ApnsOutboxJob
 		LdapSync               *scheduler.LdapSyncJob
-		SecretDrift            *flow.Job `name:"secret-drift"`
 	}
 
 	dynamicJobsParams struct {

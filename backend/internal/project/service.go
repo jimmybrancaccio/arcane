@@ -271,6 +271,7 @@ func (s *ProjectService) EnsureGitOpsProjectLinked(ctx context.Context, gitOpsSy
 		SyncDirectory:          gitOpsSync.SyncDirectory,
 		PullImageAfterSync:     gitOpsSync.PullImageAfterSync,
 		RedeployAfterSync:      gitOpsSync.RedeployAfterSync,
+		RedeployPolicy:         gitOpsSync.RedeployPolicy,
 		Mode:                   gitOpsSync.Mode,
 		BackupDirectory:        gitOpsSync.BackupDirectory,
 		BackupPaths:            gitOpsSync.BackupPaths,
@@ -1287,40 +1288,55 @@ func (s *ProjectService) UpdateProjectServices(ctx context.Context, projectID st
 	if err != nil {
 		return err
 	}
+	tagsSaved := false
+	defer s.publishTagSave(projectID, &tagsSaved)
 	defer unlock()
-	return s.updateProjectServices(ctx, projectID, options)
+	tagsSaved, err = s.updateProjectServices(ctx, projectID, options)
+	return err
 }
 
-func (s *ProjectService) updateProjectServices(ctx context.Context, projectID string, options ServiceUpdateOptions) (resultErr error) {
+// publishTagSave is deferred to run after the project unlock: the on-save Git sync takes that lock and gives up after leaseWaitTimeout.
+func (s *ProjectService) publishTagSave(projectID string, saved *bool) {
+	if *saved {
+		s.FilesChanged.Publish(projectID)
+	}
+}
+
+// updateProjectServices reports whether it wrote discovered tags to the project files.
+func (s *ProjectService) updateProjectServices(ctx context.Context, projectID string, options ServiceUpdateOptions) (tagsSaved bool, resultErr error) {
 	var finish func(error) error
 	ctx, finish, resultErr = s.beginSecretDeployment(ctx, projectID)
 	if resultErr != nil {
-		return resultErr
+		return tagsSaved, resultErr
 	}
 	defer func() { resultErr = finish(resultErr) }()
-
 	dockerHost, err := s.dockerService.DockerHost()
 	if err != nil {
-		return err
+		return tagsSaved, err
 	}
 	proj, err := s.getMutableProject(ctx, projectID)
 	if err != nil {
-		return err
+		return tagsSaved, err
 	}
 	if options.DiscoverTags {
 		effective, loadErr := s.loadComposeProjectForProject(ctx, proj, nil, options.Services...)
 		if loadErr != nil {
-			return fmt.Errorf("load project for service image checks: %w", loadErr)
+			return tagsSaved, fmt.Errorf("load project for service image checks: %w", loadErr)
 		}
-		changes, changesErr := s.updates.ImageChanges(ctx, effective, options.Services, strings.TrimSpace(kit.FromPtr(proj.GitOpsManagedBy)) != "")
+		gitOwnedSync, ownedErr := s.gitOwnedProjectSync(ctx, proj)
+		if ownedErr != nil {
+			return tagsSaved, ownedErr
+		}
+		changes, changesErr := s.updates.ImageChanges(ctx, effective, options.Services, gitOwnedSync != nil)
 		if changesErr != nil {
-			return changesErr
+			return tagsSaved, changesErr
 		}
 		if len(changes) > 0 {
 			saved, saveErr := s.saveProjectServiceImages(ctx, projectID, changes)
 			if saveErr != nil {
-				return saveErr
+				return tagsSaved, saveErr
 			}
+			tagsSaved = true
 			if len(options.Services) > 0 {
 				options.Services = slices.Compact(slices.Sorted(slices.Values(slices.Concat(options.Services, saved))))
 			}
@@ -1331,7 +1347,7 @@ func (s *ProjectService) updateProjectServices(ctx context.Context, projectID st
 	prepare := deployment.PrepareProjectBindDirectories(proj.Path)
 	compProj, err := s.loadComposeProjectForProject(ctx, proj, prepare, options.Services...)
 	if err != nil {
-		return fmt.Errorf("failed to load compose project: %w", err)
+		return tagsSaved, fmt.Errorf("failed to load compose project: %w", err)
 	}
 	dependents, stoppedDependents := s.deployment.NamespaceDependents(ctx, compProj, options.Services)
 	if len(dependents)+len(stoppedDependents) > 0 {
@@ -1348,39 +1364,58 @@ func (s *ProjectService) updateProjectServices(ctx context.Context, projectID st
 			stoppedDependents,
 		)
 		if compProj, err = s.loadComposeProjectForProject(ctx, proj, prepare, slices.Concat(options.Services, dependents, stoppedDependents)...); err != nil {
-			return fmt.Errorf("failed to load compose project with dependents: %w", err)
+			return tagsSaved, fmt.Errorf("failed to load compose project with dependents: %w", err)
+		}
+	}
+	for name, svc := range compProj.Services {
+		prepared, imageName, generated := projects.PrepareDeployServiceConfig(projectID, compProj.Name, name, svc)
+		if !generated {
+			continue
+		}
+		built, existsErr := s.imageService.ImageExistsLocally(ctx, imageName)
+		if existsErr != nil {
+			return tagsSaved, existsErr
+		}
+		if built {
+			compProj.Services[name] = prepared
 		}
 	}
 
 	defer s.eventService.BeginComposeSuppressionWindow(compProj.Name)()
 
 	if updateProjectStatusErr := s.updateProjectStatus(ctx, projectID, ProjectStatusDeploying); updateProjectStatusErr != nil {
-		return updateProjectStatusErr
+		return tagsSaved, updateProjectStatusErr
+	}
+	restoreStatus := func(ctx context.Context) {
+		if statusErr := s.updateProjectStatus(ctx, projectID, previousStatus); statusErr != nil {
+			slog.ErrorContext(ctx, "failed to restore project status before service update", "projectId", projectID, "error", statusErr)
+		}
 	}
 
+	progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
+	// Build services are skipped by the image pull, so Git-built ones are rebuilt here.
+	if rebuildErr := s.deployment.RebuildSourceServices(ctx, compProj, options.Services, progressWriter, &options.User); rebuildErr != nil {
+		restoreStatus(context.WithoutCancel(ctx))
+		return tagsSaved, rebuildErr
+	}
 	authConfigs, authErr := s.containerRegistryService.GetAllRegistryAuthConfigs(ctx)
 	if authErr != nil {
 		slog.WarnContext(ctx, "failed to load registry auth for compose pulls", "error", authErr)
 	}
-	progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
 	if updateServicesErr := s.composeCoordinator.UpdateServices(ctx, types.ComposeServiceUpdate{
 		Project: compProj, DockerHost: dockerHost, Services: options.Services, Dependents: dependents, StoppedDependents: stoppedDependents,
 		Images: s.deployment.ImageOperations(&options.User, nil, options.PinnedImages), Progress: progressWriter,
 		AuthConfigs: authConfigs, WaitTimeout: timeouts.GetDuration(s.settingsService.GetSettingsConfig().DeployWaitTimeout.AsInt(), timeouts.DefaultDeployWait),
-		RestoreBeforeMutation: func(ctx context.Context) {
-			if statusErr := s.updateProjectStatus(ctx, projectID, previousStatus); statusErr != nil {
-				slog.ErrorContext(ctx, "failed to restore project status before service update", "projectId", projectID, "error", statusErr)
-			}
-		},
+		RestoreBeforeMutation: restoreStatus,
 		Recover: func(ctx context.Context) {
 			s.restoreRuntimeProjectStatus(ctx, projectID)
 		},
 	}); updateServicesErr != nil {
-		return updateServicesErr
+		return tagsSaved, updateServicesErr
 	}
 
 	if updateProjectStatusandCountsErr := s.updateProjectStatusAndCounts(context.WithoutCancel(ctx), projectID, mo.Some(ProjectStatusRunning)); updateProjectStatusandCountsErr != nil {
-		return updateProjectStatusandCountsErr
+		return tagsSaved, updateProjectStatusandCountsErr
 	}
 
 	metadata := database.JSON{
@@ -1397,7 +1432,7 @@ func (s *ProjectService) updateProjectServices(ctx context.Context, projectID st
 	}
 	s.logProjectEvent(ctx, event.EventTypeProjectUpdate, projectID, proj.Name, options.User, metadata, "could not log project service update action")
 
-	return nil
+	return tagsSaved, nil
 }
 
 func (s *ProjectService) ArchiveProject(ctx context.Context, projectID string, user types.Actor) error {
@@ -2172,20 +2207,20 @@ func (s *ProjectService) RedeployProject(ctx context.Context, projectID string, 
 		return common.ErrSelfRedeployBlocked
 	}
 
-	explicitPullPolicy := ""
+	requestPullPolicy := ""
 	if options != nil {
-		explicitPullPolicy = projects.NormalizeDeployPullPolicy(options.PullPolicy)
+		requestPullPolicy = options.PullPolicy
 	}
-	defaultPullPolicy := projects.NormalizeDeployPullPolicy(s.settingsService.GetStringSetting(ctx, "defaultDeployPullPolicy"))
-	if explicitPullPolicy == "" && defaultPullPolicy != composeTypes.PullPolicyNever && defaultPullPolicy != composeTypes.PullPolicyAlways {
-		progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
-		writer := kit.Ternary(progressWriter == nil, io.Discard, progressWriter)
-		if pullProjectImagesErr := s.pullProjectImages(ctx, proj, writer, user, nil, projects.DefaultRedeployPullImageRefs); pullProjectImagesErr != nil {
-			slog.WarnContext(ctx, "failed to pull project images", "error", pullProjectImagesErr)
-			logWriter := docker.NewLogLineWriter(progressWriter)
-			_, _ = io.WriteString(logWriter, "WARNING: failed to pull project images; deploying with local images:\n"+pullProjectImagesErr.Error()+"\n")
-			_ = logWriter.Close()
-		}
+	defaultPullPolicy := s.settingsService.GetStringSetting(ctx, "defaultDeployPullPolicy")
+	progressWriter, _ := ctx.Value(dockertypes.ProgressWriterKey{}).(io.Writer)
+	writer := kit.Ternary(progressWriter == nil, io.Discard, progressWriter)
+	if pullProjectImagesErr := s.pullProjectImages(ctx, proj, writer, user, nil, func(compProj *composeTypes.Project) []string {
+		return projects.RedeployPullImageRefs(compProj, requestPullPolicy, defaultPullPolicy)
+	}); pullProjectImagesErr != nil {
+		slog.WarnContext(ctx, "failed to pull project images", "error", pullProjectImagesErr)
+		logWriter := docker.NewLogLineWriter(progressWriter)
+		_, _ = io.WriteString(logWriter, "WARNING: failed to pull project images; deploying with local images:\n"+pullProjectImagesErr.Error()+"\n")
+		_ = logWriter.Close()
 	}
 
 	return s.deployProject(ctx, projectID, user, options)
@@ -3937,11 +3972,18 @@ func (s *ProjectService) applyProjectUpdate(
 	volumeMigrationApplied := false
 	defer func() {
 		if err != nil && volumeMigrationApplied {
-			if rollbackErr := volumeMigration.Rollback(ctx); rollbackErr != nil {
+			rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), timeouts.DefaultDockerAPI)
+			defer cancelRollback()
+			if rollbackErr := volumeMigration.Rollback(rollbackCtx); rollbackErr != nil {
 				err = errors.Join(err, fmt.Errorf("failed to rollback project volume rename: %w", rollbackErr))
 			}
 		}
 	}()
+
+	// Copy volumes before moving the project directory so the on-disk path and DB row stay consistent while large copies run.
+	if migrationErr := projects.ApplyRenameVolumeMigration(ctx, s.updates.Operations(), volumeMigration, renameJournal, &volumeMigrationApplied); migrationErr != nil {
+		return migrationErr
+	}
 
 	// A rename moves a stopped project's directory to its sanitized new name under the projects directory.
 	renamed := newName != "" && proj.Name != newName
@@ -4005,9 +4047,6 @@ func (s *ProjectService) applyProjectUpdate(
 		ComposeFileName:   kit.Ternary(gitSync.ComposePath == "", "", filepath.Base(gitSync.ComposePath)),
 	}); persistFilesErr != nil {
 		return persistFilesErr
-	}
-	if migrationErr := projects.ApplyRenameVolumeMigration(ctx, s.updates.Operations(), volumeMigration, renameJournal, &volumeMigrationApplied); migrationErr != nil {
-		return migrationErr
 	}
 	if saveErr := s.db.WithContext(ctx).Model(&Project{}).Where("id = ?", proj.ID).Updates(func() map[string]any {
 		columns := map[string]any{
@@ -4292,18 +4331,22 @@ func (s *ProjectService) UpdateProjectServiceImages(ctx context.Context, project
 	if err != nil {
 		return err
 	}
+	tagsSaved := false
+	defer s.publishTagSave(projectID, &tagsSaved)
 	defer unlock()
 
 	services, err := s.saveProjectServiceImages(ctx, projectID, changes)
 	if err != nil {
 		return err
 	}
+	tagsSaved = true
 	// The desired source stays on failure so a partially recreated update remains retryable.
-	return s.updateProjectServices(ctx, projectID, ServiceUpdateOptions{
+	_, err = s.updateProjectServices(ctx, projectID, ServiceUpdateOptions{
 		PinnedImages: options.PinnedImages,
 		User:         options.User,
 		Services:     services,
 	})
+	return err
 }
 
 func (s *ProjectService) SaveProjectServiceImages(ctx context.Context, projectID string, changes map[string]updatertypes.ServiceImageChange) ([]string, error) {
@@ -4311,8 +4354,12 @@ func (s *ProjectService) SaveProjectServiceImages(ctx context.Context, projectID
 	if err != nil {
 		return nil, err
 	}
+	tagsSaved := false
+	defer s.publishTagSave(projectID, &tagsSaved)
 	defer unlock()
-	return s.saveProjectServiceImages(ctx, projectID, changes)
+	services, err := s.saveProjectServiceImages(ctx, projectID, changes)
+	tagsSaved = err == nil
+	return services, err
 }
 
 func (s *ProjectService) saveProjectServiceImages(ctx context.Context, projectID string, changes map[string]updatertypes.ServiceImageChange) ([]string, error) {
@@ -4323,7 +4370,11 @@ func (s *ProjectService) saveProjectServiceImages(ctx context.Context, projectID
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(kit.FromPtr(proj.GitOpsManagedBy)) != "" {
+	gitOwnedSync, err := s.gitOwnedProjectSync(ctx, proj)
+	if err != nil {
+		return nil, err
+	}
+	if gitOwnedSync != nil {
 		return nil, errors.New("tag updates cannot edit a GitOps-managed project; update image tags in the source repository")
 	}
 	// Selecting the changed services keeps profile-gated ones active.
@@ -4505,8 +4556,9 @@ func (s *ProjectService) workspaceComposeFileName(ctx context.Context, proj *Pro
 	return projects.DefaultComposeFileName
 }
 
-// gitOpsOwnedWorkspacePaths returns nil without a live sync, including a stale gitops_managed_by marker.
-func (s *ProjectService) gitOpsOwnedWorkspacePaths(ctx context.Context, proj *Project) (map[string]struct{}, error) {
+// gitOwnedProjectSync returns the live GitOps sync when Git owns the project files,
+// or nil without one (including a stale gitops_managed_by marker or a bidirectional sync).
+func (s *ProjectService) gitOwnedProjectSync(ctx context.Context, proj *Project) (*GitOpsSync, error) {
 	if strings.TrimSpace(kit.FromPtr(proj.GitOpsManagedBy)) == "" {
 		return nil, nil
 	}
@@ -4515,9 +4567,18 @@ func (s *ProjectService) gitOpsOwnedWorkspacePaths(ctx context.Context, proj *Pr
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		return nil, nil
 	case err != nil:
-		return nil, fmt.Errorf("load gitops sync for workspace: %w", err)
+		return nil, fmt.Errorf("load gitops sync for project: %w", err)
 	case syncRecord.Mode == types.GitOpsSyncModeBidirectional:
 		return nil, nil
+	}
+	return &syncRecord, nil
+}
+
+// gitOpsOwnedWorkspacePaths returns nil without a live sync, including a stale gitops_managed_by marker.
+func (s *ProjectService) gitOpsOwnedWorkspacePaths(ctx context.Context, proj *Project) (map[string]struct{}, error) {
+	syncRecord, err := s.gitOwnedProjectSync(ctx, proj)
+	if err != nil || syncRecord == nil {
+		return nil, err
 	}
 	return workspace.OwnedPaths(syncRecord.SyncedFiles, syncRecord.ComposePath)
 }

@@ -9,7 +9,11 @@ import type { Activity } from '../types/activity.type';
 import { Project } from 'types/project.type';
 import { TEST_COMPOSE_YAML, TEST_ENV_FILE } from '../setup/project.data';
 import { openRowActionsMenu } from '../utils/table-actions.util';
-import { getCodeMirrorValue, setCodeMirrorValue } from '../utils/playwright.util';
+import {
+	getCodeMirrorValue,
+	patchUserPreferences,
+	setCodeMirrorValue
+} from '../utils/playwright.util';
 import { expect as vitestExpect } from 'vite-plus/test';
 
 const ROUTES = {
@@ -779,9 +783,19 @@ test.describe('New Compose Project Page', () => {
 				forceRecreate: true,
 				removeOrphans: false,
 				// Destructive, so it stays off unless explicitly toggled for this deploy.
-				recreateVolumes: false
+				recreateVolumes: false,
+				// The project has no build directive.
+				build: false
 			});
 		} finally {
+			await patchUserPreferences(page, {
+				deployOptions: {
+					pullPolicy: 'missing',
+					forceRecreate: false,
+					removeOrphans: false,
+					userOverrodePullPolicy: false
+				}
+			}).catch(() => undefined);
 			await destroyProjectByNameViaAPI(page, projectName);
 		}
 	});
@@ -794,6 +808,14 @@ test.describe('New Compose Project Page', () => {
 		const projectName = `test-redeploy-options-${Date.now()}`;
 
 		try {
+			await patchUserPreferences(page, {
+				deployOptions: {
+					pullPolicy: 'missing',
+					forceRecreate: false,
+					removeOrphans: false,
+					userOverrodePullPolicy: false
+				}
+			});
 			await createProjectViaUI(page, projectName);
 
 			// Reset scroll so the floating header doesn't appear from stale scroll state
@@ -869,6 +891,14 @@ test.describe('New Compose Project Page', () => {
 				recreateVolumes: false
 			});
 		} finally {
+			await patchUserPreferences(page, {
+				deployOptions: {
+					pullPolicy: 'missing',
+					forceRecreate: false,
+					removeOrphans: false,
+					userOverrodePullPolicy: false
+				}
+			}).catch(() => undefined);
 			await destroyProjectByNameViaAPI(page, projectName);
 		}
 	});
@@ -951,6 +981,9 @@ test.describe('New Compose Project Page', () => {
 			});
 		} finally {
 			releaseRedeploy();
+			await patchUserPreferences(page, { tablePreferences: { 'arcane-project-table': {} } }).catch(
+				() => undefined
+			);
 			await destroyProjectByNameViaAPI(page, projectName);
 		}
 	});
@@ -1648,6 +1681,7 @@ test.describe('Project Detail Page', () => {
 			let projectId = '';
 
 			try {
+				await patchUserPreferences(page, { logPreferences: { autoStart: false } });
 				const created = await createExitedMarkerProject(page, projectName);
 				projectId = created.projectId;
 
@@ -1661,10 +1695,7 @@ test.describe('Project Detail Page', () => {
 					'With auto-start disabled the viewer must wait for Start'
 				).toHaveAttribute('data-is-streaming', 'false');
 
-				// PersistedState JSON-serializes values, so the stored form is the quoted string "true".
-				await page.evaluate(() =>
-					localStorage.setItem('arcane_log_auto_start', JSON.stringify('true'))
-				);
+				await patchUserPreferences(page, { logPreferences: { autoStart: true } });
 				await page.reload();
 				await page.waitForLoadState('load');
 
@@ -1674,6 +1705,9 @@ test.describe('Project Detail Page', () => {
 				});
 				await expect(reloadedViewer).toContainText(created.marker, { timeout: 20000 });
 			} finally {
+				await patchUserPreferences(page, { logPreferences: { autoStart: false } }).catch(
+					() => undefined
+				);
 				await destroyProjectByIdViaAPI(page, projectId);
 			}
 		}

@@ -49,6 +49,7 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/backup"
+	"getarcane.dev/arcane/v3/internal/build"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
@@ -117,6 +118,10 @@ func (b testBuildBuilder) BuildImage(_ context.Context, _ string, _ buildtypes.B
 
 func (testBuildBuilder) BuildSettings() buildtypes.BuildSettings {
 	return buildtypes.BuildSettings{}
+}
+
+func (testBuildBuilder) RebuildFromSource(context.Context, string, build.SourceRebuildOptions) (bool, error) {
+	return false, nil
 }
 
 func loadTestConfig(t testing.TB) *config.Config {
@@ -1070,7 +1075,6 @@ func TestProjectService_PullProjectImages_UpdatesCurrentImageRecordAfterPull(t *
 }
 
 func TestProjectService_RedeployProject_RespectsPullPolicy(t *testing.T) {
-	imageRef := "registry.example.com/team/app:1.2.3"
 	repository := "registry.example.com/team/app"
 	imageID := "sha256:team-app-redeploy"
 	imageDigest := digest.FromString("team-app-redeploy-digest").String()
@@ -1078,10 +1082,25 @@ func TestProjectService_RedeployProject_RespectsPullPolicy(t *testing.T) {
 	tests := []struct {
 		options           *types.ProjectDeployOptions
 		name              string
+		imageTag          string
 		composePullPolicy string
 		defaultPullPolicy string
 		wantPullCount     int
 	}{
+		{
+			name:              "explicit missing still pulls the latest tag",
+			imageTag:          "latest",
+			defaultPullPolicy: "missing",
+			options:           &types.ProjectDeployOptions{PullPolicy: "missing"},
+			wantPullCount:     1,
+		},
+		{
+			name:              "explicit never skips the latest tag",
+			imageTag:          "latest",
+			defaultPullPolicy: "missing",
+			options:           &types.ProjectDeployOptions{PullPolicy: "never"},
+			wantPullCount:     0,
+		},
 		{
 			name:              "explicit missing skips pull when image exists locally",
 			defaultPullPolicy: "always",
@@ -1125,6 +1144,7 @@ func TestProjectService_RedeployProject_RespectsPullPolicy(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 			db := setupProjectTestDB(t)
+			imageRef := repository + ":" + cmp.Or(tt.imageTag, "1.2.3")
 
 			projectsDir := t.TempDir()
 			t.Setenv("ARCANE_PROJECTS_DIRECTORY", projectsDir)
@@ -2009,6 +2029,186 @@ func TestProjectService_ApplyProjectUpdateWithRenameJournal_AppliesVolumeMigrati
 	require.NoError(t, db.First(&fromDB, "id = ?", project.ID).Error)
 	assert.Equal(t, "bar", fromDB.Name)
 	assert.Equal(t, filepath.Join(projectsDir, "bar"), fromDB.Path)
+}
+
+func TestProjectService_UpdateProject_VolumeCopyKeepsDirectoryConsistentAndRollsBackOnCancel(t *testing.T) {
+	db := setupProjectTestDB(t)
+	require.NoError(t, db.AutoMigrate(&kv.KVEntry{}))
+	ctx := t.Context()
+
+	projectsDir := t.TempDir()
+	t.Setenv("ARCANE_PROJECTS_DIRECTORY", projectsDir)
+
+	settingsService, err := newSettingsServiceForTest(t, ctx, db)
+	require.NoError(t, err)
+	require.NoError(t, settingsService.UpdateSetting(ctx, "projectsDirectory", projectsDir))
+
+	originalDirName := "Foo"
+	originalPath := createComposeProjectDir(t, projectsDir, originalDirName)
+	targetPath := filepath.Join(projectsDir, "bar")
+	composeYAML := "services:\n  app:\n    image: nginx:alpine\n    volumes:\n      - data:/data\nvolumes:\n  data:\n    driver: local\n"
+	require.NoError(t, os.WriteFile(filepath.Join(originalPath, "compose.yaml"), []byte(composeYAML), 0o644))
+
+	project := &Project{
+		ID:      "proj-volume-copy-cancel",
+		Name:    "Foo",
+		DirName: &originalDirName,
+		Path:    originalPath,
+		Status:  ProjectStatusStopped,
+	}
+	require.NoError(t, db.Create(project).Error)
+
+	updateCtx, cancelUpdate := context.WithCancel(ctx)
+	defer cancelUpdate()
+
+	var (
+		mu                sync.Mutex
+		existingVolumes   = map[string]mobyVolume.Volume{"foo_data": {Name: "foo_data", Driver: "local"}}
+		containerSeq      atomic.Int32
+		copyIntercepted   atomic.Bool
+		midCopyDirIntact  atomic.Bool
+		midCopyTargetFree atomic.Bool
+		midCopyReadable   atomic.Bool
+		midCopyPhase      atomic.Value
+		svc               *ProjectService
+	)
+	kvService := kv.NewKVService(db)
+
+	dockerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/_ping"):
+			_, _ = io.WriteString(w, "OK")
+		case strings.HasSuffix(r.URL.Path, "/version"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]string{
+				"ApiVersion":    "1.41",
+				"MinAPIVersion": "1.24",
+				"Version":       "24.0.0",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, []mobyContainer.Summary{})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]any{"Id": "sha256:helper"})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/volumes/create"):
+			var req struct {
+				Name   string `json:"Name"`
+				Driver string `json:"Driver"`
+			}
+			_ = json.UnmarshalRead(r.Body, &req)
+			vol := mobyVolume.Volume{Name: req.Name, Driver: cmp.Or(req.Driver, "local")}
+			mu.Lock()
+			existingVolumes[req.Name] = vol
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.MarshalWrite(w, vol)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/volumes/"):
+			name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			mu.Lock()
+			vol, ok := existingVolumes[name]
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, vol)
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/volumes/"):
+			name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			mu.Lock()
+			_, ok := existingVolumes[name]
+			delete(existingVolumes, name)
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
+			id := fmt.Sprintf("holder-%d", containerSeq.Add(1))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.MarshalWrite(w, map[string]string{"Id": id})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/archive"):
+			w.Header().Set("X-Docker-Container-Path-Stat", "e30=")
+			w.Header().Set("Content-Type", "application/x-tar")
+			_, _ = w.Write(make([]byte, 1024))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/archive"):
+			copyIntercepted.Store(true)
+			if _, statErr := os.Stat(filepath.Join(originalPath, "compose.yaml")); statErr == nil {
+				midCopyDirIntact.Store(true)
+			}
+			if _, statErr := os.Stat(targetPath); errors.Is(statErr, os.ErrNotExist) {
+				midCopyTargetFree.Store(true)
+			}
+			if details, detailsErr := svc.GetProjectDetails(ctx, project.ID, types.ProjectDetailsOptions{IncludeComposeContent: true}); detailsErr == nil && details.ComposeContent == composeYAML {
+				midCopyReadable.Store(true)
+			}
+			if raw, ok, kvErr := kvService.Get(ctx, types.ProjectRenameJournalKeyPrefix+project.ID); kvErr == nil && ok {
+				var journal types.ProjectRenameJournal
+				if json.Unmarshal([]byte(raw), &journal) == nil {
+					midCopyPhase.Store(journal.Phase)
+				}
+			}
+			cancelUpdate()
+			w.WriteHeader(http.StatusRequestTimeout)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(dockerServer.Close)
+	t.Setenv("DOCKER_HOST", dockerHostFromProjectRuntimeServerURL(t, dockerServer.URL))
+
+	dockerService := newSettingsDockerService(t, newTestDockerClient(t, dockerServer))
+	svc = NewProjectService(ProjectServiceParams{
+		Secrets:         testSecretRuntime{},
+		DB:              db,
+		SettingsService: settingsService,
+		EventService:    event.NewEventService(db, &config.Config{}, nil),
+		ImageService: image.NewImageService(image.ImageServiceParams{
+			DB: db,
+		}),
+		DockerService:            dockerService,
+		BuildService:             testBuildBuilder{},
+		Config:                   loadTestConfig(t),
+		KVService:                kvService,
+		ContainerRegistryService: newProjectTestRegistryService(db, dockerService, settingsService),
+	})
+
+	_, err = svc.UpdateProject(updateCtx, project.ID, new("bar"), nil, nil, nil, types.Actor{
+		ID:       "u1",
+		Username: "tester",
+	})
+
+	require.Error(t, err)
+	assert.True(t, copyIntercepted.Load())
+	assert.True(t, midCopyDirIntact.Load(), "source directory must remain in place while copying volumes")
+	assert.True(t, midCopyTargetFree.Load(), "target directory must not be created while copying volumes")
+	assert.True(t, midCopyReadable.Load(), "project details must remain readable while copying volumes")
+	assert.Equal(t, types.ProjectRenameJournalPhaseTargetsCopied, midCopyPhase.Load())
+
+	assert.DirExists(t, originalPath)
+	assert.NoDirExists(t, targetPath)
+
+	mu.Lock()
+	_, sourceStillExists := existingVolumes["foo_data"]
+	_, targetStillExists := existingVolumes["bar_data"]
+	mu.Unlock()
+	assert.True(t, sourceStillExists, "source volume must remain intact after cancelled rename")
+	assert.False(t, targetStillExists, "target volume must be rolled back even when update context is cancelled")
+
+	_, journalStillExists, kvErr := kvService.Get(ctx, types.ProjectRenameJournalKeyPrefix+project.ID)
+	require.NoError(t, kvErr)
+	assert.False(t, journalStillExists, "rename journal must be cleared even when update context is cancelled")
+
+	var fromDB Project
+	require.NoError(t, db.First(&fromDB, "id = ?", project.ID).Error)
+	assert.Equal(t, "Foo", fromDB.Name)
+	assert.Equal(t, originalPath, fromDB.Path)
 }
 
 func TestProjectService_PrepareProjectRenameVolumeMigrationForUpdate_UsesComposePreview(t *testing.T) {
@@ -9279,6 +9479,20 @@ func TestUpdateProjectServiceImagesRejectsManagedOrArchived(t *testing.T) {
 				IsArchived:      name == "archived",
 			}
 			require.NoError(t, db.Create(&proj).Error)
+			if name == "gitops" {
+				require.NoError(t, db.Create(&GitOpsSync{
+					ID:            "sync",
+					Name:          "deploy-sync",
+					EnvironmentID: "0",
+					RepositoryID:  "repo-1",
+					Branch:        "main",
+					ComposePath:   "compose.yaml",
+					TargetType:    "project",
+					ProjectName:   proj.Name,
+					ProjectID:     &proj.ID,
+					Mode:          types.GitOpsSyncModeDeploy,
+				}).Error)
+			}
 			service := NewProjectService(ProjectServiceParams{
 				Secrets:      testSecretRuntime{},
 				DB:           db,
@@ -9791,6 +10005,123 @@ func TestProjectServiceManualUpdateDiscoversTags(t *testing.T) {
 				require.Equal(t, strings.Replace(source, "image: app:1.2.0", "image: "+tt.wantRef, 1), string(content))
 			} else {
 				require.Equal(t, source, string(content))
+			}
+		})
+	}
+}
+
+func TestProjectServiceTagUpdatesGitOpsSyncModes(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		mode        string
+		wantAllowed bool
+	}{
+		{name: "bidirectional allows tag updates and publishes file change", mode: types.GitOpsSyncModeBidirectional, wantAllowed: true},
+		{name: "deploy refuses tag updates", mode: types.GitOpsSyncModeDeploy, wantAllowed: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			db := setupProjectTestDB(t)
+			directory := t.TempDir()
+			require.NoError(t, db.AutoMigrate(&registryInternal.ContainerRegistry{}))
+			t.Setenv("ARCANE_PROJECTS_DIRECTORY", directory)
+			settingsService, err := newSettingsServiceForTest(t, ctx, db)
+			require.NoError(t, err)
+			require.NoError(t, settingsService.UpdateSetting(ctx, "projectsDirectory", directory))
+			path := createComposeProjectDir(t, directory, "gitops-tag-"+tt.mode)
+			source := "services:\n  app:\n    image: app:1.2.0\n    labels:\n      com.getarcaneapp.arcane.updater.strategy: tag\n      com.getarcaneapp.arcane.updater.constraint: 1.x\n"
+			require.NoError(t, os.WriteFile(filepath.Join(path, "compose.yaml"), []byte(source), 0o600))
+			syncID := "sync-" + tt.mode
+			proj := &Project{
+				ID:              "proj-" + tt.mode,
+				Name:            "gitops-tag-" + tt.mode,
+				Path:            path,
+				Status:          ProjectStatusRunning,
+				GitOpsManagedBy: &syncID,
+			}
+			require.NoError(t, db.Create(proj).Error)
+			require.NoError(t, db.Create(&GitOpsSync{
+				ID:            syncID,
+				Name:          "gitops-" + tt.mode,
+				EnvironmentID: "0",
+				RepositoryID:  "repo-1",
+				Branch:        "main",
+				ComposePath:   "compose.yaml",
+				TargetType:    "project",
+				ProjectName:   proj.Name,
+				ProjectID:     &proj.ID,
+				Mode:          tt.mode,
+			}).Error)
+
+			deploymentError := errors.New("deployment reached")
+			originalComposeStop := composeStopProjectServices
+			originalComposeUp := composeUpProjectServices
+			t.Cleanup(func() {
+				composeStopProjectServices = originalComposeStop
+				composeUpProjectServices = originalComposeUp
+			})
+			composeStopProjectServices = func(context.Context, types.ComposeTarget) error {
+				return nil
+			}
+			composeUpProjectServices = func(context.Context, types.ComposeUpOptions) error {
+				return deploymentError
+			}
+			pullDocker := newSettingsDockerService(t, newTestDockerClient(t, newImagePullServerWithObserver(t, nil, nil)))
+			transport := &serviceTagTransport{tags: []string{"1.2.0", "1.3.0", "2.0.0"}}
+			registryService := registryInternal.NewContainerRegistryService(registryInternal.ContainerRegistryServiceParams{
+				DB:              db,
+				KVService:       kv.NewKVService(db),
+				SettingsService: settingsService,
+				HTTPClient:      &http.Client{Transport: transport},
+			})
+			service := NewProjectService(ProjectServiceParams{
+				Secrets:         testSecretRuntime{},
+				DB:              db,
+				SettingsService: settingsService,
+				EventService:    event.NewEventService(db, &config.Config{}, nil),
+				ImageService: image.NewImageService(image.ImageServiceParams{
+					DB:              db,
+					DockerService:   pullDocker,
+					RegistryService: newProjectTestRegistryService(db, pullDocker, settingsService),
+					ImageUpdateService: imageupdate.NewImageUpdateService(imageupdate.ImageUpdateServiceParams{
+						DB:              db,
+						EventService:    event.NewEventService(db, &config.Config{}, nil),
+						ActivityService: activity.NewActivityService(db, settingsService),
+						DockerService:   pullDocker,
+					}),
+					EventService:    event.NewEventService(db, &config.Config{}, nil),
+					SettingsService: settingsService,
+				}),
+				DockerService:            newUnreachableDockerService(t),
+				BuildService:             testBuildBuilder{},
+				ContainerRegistryService: registryService,
+				KVService:                kv.NewKVService(db),
+			})
+			var published []string
+			service.FilesChanged.Subscribe(func(projectID string) {
+				published = append(published, projectID)
+			})
+
+			err = service.UpdateProjectServices(ctx, proj.ID, ServiceUpdateOptions{
+				User:         types.SystemUser,
+				Services:     []string{"app"},
+				DiscoverTags: true,
+			})
+			content, readErr := os.ReadFile(filepath.Join(path, "compose.yaml"))
+			require.NoError(t, readErr)
+			if tt.wantAllowed {
+				require.ErrorIs(t, err, deploymentError)
+				require.Equal(t, strings.Replace(source, "image: app:1.2.0", "image: app:1.3.0", 1), string(content))
+				require.Equal(t, []string{proj.ID}, published)
+			} else {
+				require.ErrorContains(t, err, "source repository")
+				require.Equal(t, source, string(content))
+				require.Empty(t, published)
+				_, saveErr := service.SaveProjectServiceImages(ctx, proj.ID, map[string]updatertypes.ServiceImageChange{
+					"app": {ExpectedRef: "app:1.2.0", TargetRef: "app:1.3.0"},
+				})
+				require.ErrorContains(t, saveErr, "source repository")
+				require.Empty(t, published)
 			}
 		})
 	}

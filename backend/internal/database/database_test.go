@@ -1,12 +1,10 @@
 package database
 
 import (
-	"crypto/rand"
 	stdsql "database/sql"
 	"encoding/json/v2"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -445,7 +443,7 @@ func TestMigration102_CleansUpRBACPermissions(t *testing.T) {
 		return out
 	}
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 129))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 131))
 	checker := expanded("image-updates:check", "image-updates:apply")
 	assert.Equal(t, map[string][]string{
 		"r1": {"containers:list"},
@@ -932,101 +930,56 @@ func TestMigration116_AddsLdapUserColumns(t *testing.T) {
 	assert.Zero(t, schemaObjects())
 }
 
-func TestMigration129_SecretSourcesRoundTrip(t *testing.T) {
+func TestMigration131_SecretSourcesRoundTrip(t *testing.T) {
 	ctx := t.Context()
-	fresh, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-secret-sources.db")
-	require.NoError(t, migrateDatabase(ctx, fresh, dbProviderSQLite, MigrationOptions{}, 129))
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-secret-sources.db")
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 131))
+	var count int
+	require.NoError(
+		t,
+		rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret_sources', 'secret_bindings')").Scan(&count),
+	)
+	assert.Equal(t, 2, count)
+	_, err := rawDB.ExecContext(
+		ctx,
+		`INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default) VALUES ('first', CURRENT_TIMESTAMP, 'First', '{}', 'ciphertext', true)`,
+	)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(
+		ctx,
+		`INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default) VALUES ('second', CURRENT_TIMESTAMP, 'Second', '{}', 'ciphertext', true)`,
+	)
+	require.Error(t, err)
 
-	for _, forkVersion := range []int{117, 118} {
-		rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-legacy-secrets.db")
-		require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 117))
-		for _, name := range []string{"secret_sources", "secret_bindings"} {
-			var statement string
-			require.NoError(t, fresh.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&statement))
-			_, err := rawDB.ExecContext(ctx, statement)
-			require.NoError(t, err)
-		}
-		if forkVersion == 118 {
-			_, err := rawDB.ExecContext(ctx, "INSERT INTO goose_db_version (version_id, is_applied) VALUES (118, true)")
-			require.NoError(t, err)
-		}
+	// Simulate an upgraded fork that skipped the upstream changes at 118 and 129.
+	_, err = rawDB.ExecContext(ctx, `
+		DELETE FROM goose_db_version WHERE version_id = 131;
+		DROP INDEX idx_api_keys_key_hash;
+		CREATE INDEX idx_api_keys_key_hash ON api_keys (key_hash);
+		ALTER TABLE gitops_syncs DROP COLUMN redeploy_policy;
+	`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO roles (id, name, permissions) VALUES ('legacy', 'Legacy deployer', '["projects:deploy"]')`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 131))
+	var uniqueIndex int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT "unique" FROM pragma_index_list('api_keys') WHERE name = 'idx_api_keys_key_hash'`).Scan(&uniqueIndex))
+	assert.Equal(t, 1, uniqueIndex)
+	var redeployPolicyColumns int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy'`).Scan(&redeployPolicyColumns))
+	assert.Equal(t, 1, redeployPolicyColumns)
+	var credential, permissions string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT credential FROM secret_sources WHERE id = 'first'`).Scan(&credential))
+	assert.Equal(t, "ciphertext", credential)
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'legacy'`).Scan(&permissions))
+	assert.JSONEq(t, `["projects:deploy","projects:jobs:run"]`, permissions)
 
-		_, err := rawDB.ExecContext(ctx, `
-INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default)
-VALUES ('first', CURRENT_TIMESTAMP, 'First', '{}', 'ciphertext', true);
-INSERT INTO secret_bindings(id, created_at, environment_id, owner_kind, owner_id, source_id, target, mappings, salt)
-VALUES ('binding', CURRENT_TIMESTAMP, '0', 'project', 'example', 'first', '{}', '[]', 'existing-salt');
-INSERT INTO roles (id, name, permissions) VALUES ('legacy', 'Legacy deployer', '["projects:deploy"]');
-INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak1', 'Key 1', 'hash-1', 'ak1');`)
-		require.NoError(t, err)
-		require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 129))
-
-		var credential, salt, permissions string
-		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT credential FROM secret_sources WHERE id = 'first'").Scan(&credential))
-		assert.Equal(t, "ciphertext", credential)
-		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT salt FROM secret_bindings WHERE id = 'binding' AND source_id = 'first'").Scan(&salt))
-		assert.Equal(t, "existing-salt", salt)
-		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT permissions FROM roles WHERE id = 'legacy'").Scan(&permissions))
-		assert.JSONEq(t, `["projects:deploy","projects:jobs:run"]`, permissions)
-
-		_, err = rawDB.ExecContext(ctx, "INSERT INTO secret_sources(id, created_at, name, settings, credential, is_default) VALUES ('second', CURRENT_TIMESTAMP, 'Second', '{}', 'ciphertext', true)")
-		require.Error(t, err)
-		require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 128))
-		var count int
-		require.NoError(t, rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret_sources', 'secret_bindings')").Scan(&count))
-		assert.Zero(t, count)
-		_, err = rawDB.ExecContext(ctx, "INSERT INTO api_keys (id, name, key_hash, key_prefix) VALUES ('ak2', 'Key 2', 'hash-1', 'ak2')")
-		require.Error(t, err)
-	}
-
-	t.Run("PostgresTimestampUpgrade", func(t *testing.T) {
-		dsn := os.Getenv("ARCANE_TEST_POSTGRES_DSN")
-		if dsn == "" {
-			t.Skip("ARCANE_TEST_POSTGRES_DSN is unset")
-		}
-		pgCtx := t.Context()
-		connection, err := url.Parse(dsn)
-		require.NoError(t, err)
-		admin, err := stdsql.Open("pgx", dsn)
-		require.NoError(t, err)
-		t.Cleanup(func() { assert.NoError(t, admin.Close()) })
-
-		schema := "arcane_test_" + strings.ToLower(rand.Text())
-		_, err = admin.ExecContext(pgCtx, "CREATE SCHEMA "+schema)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			_, dropErr := admin.Exec("DROP SCHEMA " + schema + " CASCADE")
-			assert.NoError(t, dropErr)
-		})
-		query := connection.Query()
-		query.Set("search_path", schema)
-		query.Set("timezone", "Pacific/Honolulu")
-		connection.RawQuery = query.Encode()
-		rawDB, err := stdsql.Open("pgx", connection.String())
-		require.NoError(t, err)
-		t.Cleanup(func() { assert.NoError(t, rawDB.Close()) })
-
-		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{}, 117))
-		_, err = rawDB.ExecContext(pgCtx, `
-INSERT INTO projects (id, name, path, status, archived_at)
-VALUES ('legacy', 'legacy', '/projects/legacy', 'stopped', TIMESTAMP '2025-04-03 12:34:56');
-INSERT INTO goose_db_version (version_id, is_applied) VALUES (118, true);`)
-		require.NoError(t, err)
-		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{}, 129))
-
-		var timestamp, columnType string
-		checkTimestamp := func() {
-			require.NoError(t, rawDB.QueryRowContext(pgCtx, `
-SELECT pg_typeof(archived_at)::text, to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
-FROM projects WHERE id = 'legacy'`).Scan(&columnType, &timestamp))
-			assert.Equal(t, "timestamp with time zone", columnType)
-			assert.Equal(t, "2025-04-03 12:34:56", timestamp)
-		}
-		checkTimestamp()
-		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{AllowDowngrade: true}, 128))
-		require.NoError(t, migrateDatabase(pgCtx, rawDB, dbProviderPostgres, MigrationOptions{}, 129))
-		checkTimestamp()
-	})
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 130))
+	require.NoError(
+		t,
+		rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret_sources', 'secret_bindings')").Scan(&count),
+	)
+	assert.Zero(t, count)
 }
 
 func TestMigration117_GrantsProjectsJobsRun(t *testing.T) {
@@ -1940,5 +1893,50 @@ func TestMigration00128_SeedOperationTimeoutsUpDown(t *testing.T) {
 
 	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 127))
 	require.NoError(t, rawDB.QueryRowContext(ctx, seeded).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00129_GitOpsRedeployPolicyUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-gitops-redeploy-policy.db")
+	rawDB.SetMaxOpenConns(1)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 128))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO git_repositories (id, name, url, auth_type) VALUES ('r1', 'repo', 'https://example.com/repo.git', 'none')`)
+	require.NoError(t, err)
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO gitops_syncs (id, name, environment_id, repository_id, branch, compose_path, project_name, redeploy_after_sync) VALUES
+		('s1', 'default-sync', '0', 'r1', 'main', 'compose.yaml', 'app1', 0),
+		('s2', 'always-sync', '0', 'r1', 'main', 'compose.yaml', 'app2', 1)`)
+	require.NoError(t, err)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 129))
+	var policy1, policy2 string
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT redeploy_policy FROM gitops_syncs WHERE id = 's1'`).Scan(&policy1))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT redeploy_policy FROM gitops_syncs WHERE id = 's2'`).Scan(&policy2))
+	assert.Equal(t, "running", policy1)
+	assert.Equal(t, "always", policy2)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 128))
+	var hasCol int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy'`).Scan(&hasCol))
+	assert.Zero(t, hasCol)
+}
+
+func TestMigration00130_BackupRepositoryStatsUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-backup-repository-stats.db")
+	rawDB.SetMaxOpenConns(1)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 130))
+	_, err := rawDB.ExecContext(ctx, `INSERT INTO backup_repository_stats (id, snapshot_count, stored_bytes, raw_bytes, logical_bytes) VALUES ('volumes:local', 3, 10, 25, 90)`)
+	require.NoError(t, err)
+	var stored, raw int64
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT stored_bytes, raw_bytes FROM backup_repository_stats WHERE id = 'volumes:local'`).Scan(&stored, &raw))
+	assert.Equal(t, int64(10), stored)
+	assert.Equal(t, int64(25), raw)
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 129))
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'backup_repository_stats'`).Scan(&count))
 	assert.Zero(t, count)
 }

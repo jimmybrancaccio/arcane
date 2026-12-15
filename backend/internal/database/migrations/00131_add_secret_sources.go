@@ -8,13 +8,28 @@ import (
 )
 
 const (
+	// Fork databases recorded version 118 before the upstream schema hardening.
+	v131PostgresRepair = `
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'image_builds'
+          AND column_name = 'created_at' AND data_type = 'timestamp without time zone'
+    ) THEN
+` + v118PostgresUp + `
+    END IF;
+END;
+$$;
+`
+
 	legacySecretSchema     = "EXISTS (SELECT 1 FROM legacy_secret_schema)"
 	dropLegacySecretSchema = "DROP TABLE legacy_secret_schema;"
-	v129SQLiteDetect       = `CREATE TEMP TABLE legacy_secret_schema AS SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources';
+	v131SQLiteDetect       = `CREATE TEMP TABLE legacy_secret_schema AS SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources';
 `
-	v129PostgresDetect = `CREATE TEMP TABLE legacy_secret_schema AS SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'secret_sources';
+	v131PostgresDetect = `CREATE TEMP TABLE legacy_secret_schema AS SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'secret_sources';
 `
-	v129Up = `
+	v131Up = `
 CREATE TABLE IF NOT EXISTS secret_sources (
  id TEXT PRIMARY KEY, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP,
  name TEXT NOT NULL UNIQUE, settings TEXT NOT NULL, credential TEXT NOT NULL,
@@ -36,7 +51,7 @@ CREATE INDEX IF NOT EXISTS idx_secret_bindings_environment_id ON secret_bindings
 CREATE INDEX IF NOT EXISTS idx_secret_bindings_owner ON secret_bindings(environment_id, owner_kind, owner_id);
 CREATE INDEX IF NOT EXISTS idx_secret_bindings_cluster ON secret_bindings(cluster_id, owner_kind, owner_id);
 `
-	v129SQLitePermissions = `
+	v131SQLitePermissions = `
 CREATE TEMP TABLE prior_permissions(permission TEXT PRIMARY KEY);
 INSERT INTO prior_permissions VALUES ('users:list'),
 ('users:read'),
@@ -297,7 +312,7 @@ GROUP BY source.api_key_id, source.environment_id;
 DROP TABLE prior_permissions;
 DROP TABLE source_permissions;
 `
-	v129PostgresPermissions = `
+	v131PostgresPermissions = `
 CREATE TEMP TABLE prior_permissions(permission TEXT PRIMARY KEY);
 INSERT INTO prior_permissions VALUES ('users:list'),
 ('users:read'),
@@ -555,58 +570,40 @@ GROUP BY source.api_key_id, source.environment_id;
 DROP TABLE prior_permissions;
 DROP TABLE source_permissions;
 `
-	v129SQLitePermissionsDown = `UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT LIKE 'secret-sources:%');
+	v131SQLitePermissionsDown = `UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT LIKE 'secret-sources:%');
 DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
-	v129PostgresPermissionsDown = `UPDATE roles SET permissions = permissions - 'secret-sources:read' - 'secret-sources:manage' - 'secret-sources:use';
+	v131PostgresPermissionsDown = `UPDATE roles SET permissions = permissions - 'secret-sources:read' - 'secret-sources:manage' - 'secret-sources:use';
 DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
-	v129Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
+	v131Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
 
-	v129SQLiteUniqueAPIKeyIndex   = `SELECT EXISTS (SELECT 1 FROM pragma_index_list('api_keys') WHERE name = 'idx_api_keys_key_hash' AND "unique" = 1)`
-	v129PostgresUniqueAPIKeyIndex = `SELECT EXISTS (
-		SELECT 1 FROM pg_index
-		WHERE indexrelid = to_regclass('idx_api_keys_key_hash') AND indrelid = 'api_keys'::regclass AND indisunique
-	)`
-	v129PostgresLegacyTimestamps = `SELECT EXISTS (
-		SELECT 1 FROM information_schema.columns
-		WHERE table_schema = current_schema() AND table_name = 'image_builds'
-		  AND column_name = 'created_at' AND data_type = 'timestamp without time zone'
-	)`
+	v131SQLiteHasRedeployPolicy   = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy')`
+	v131PostgresHasRedeployPolicy = `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+ WHERE table_schema = current_schema() AND table_name = 'gitops_syncs' AND column_name = 'redeploy_policy')`
 )
 
 func init() {
-	goose.AddMigrationContext(upSecretSources, run(v129SQLitePermissionsDown+v129Down, v129PostgresPermissionsDown+v129Down))
+	goose.AddMigrationContext(upSecretSources, run(v131SQLitePermissionsDown+v131Down, v131PostgresPermissionsDown+v131Down))
 }
 
 func upSecretSources(ctx context.Context, tx *sql.Tx) error {
-	// Fork 3.1.1 used migration 118 for secrets, so Goose may have skipped upstream schema hardening.
-	indexQuery := v129SQLiteUniqueAPIKeyIndex
+	// The patched v3.2.1 used version 129 for secrets before upstream added the redeploy policy.
+	query := v131SQLiteHasRedeployPolicy
 	if Dialect == goose.DialectPostgres {
-		indexQuery = v129PostgresUniqueAPIKeyIndex
+		query = v131PostgresHasRedeployPolicy
 	}
-	var unique bool
-	if err := tx.QueryRowContext(ctx, indexQuery).Scan(&unique); err != nil {
+	var hasRedeployPolicy bool
+	if err := tx.QueryRowContext(ctx, query).Scan(&hasRedeployPolicy); err != nil {
 		return err
 	}
-	if !unique {
-		if _, err := tx.ExecContext(ctx, v118SQLiteUp); err != nil {
+	if !hasRedeployPolicy {
+		if err := run(v129SQLiteUp, v129PostgresUp)(ctx, tx); err != nil {
 			return err
-		}
-	}
-	if Dialect == goose.DialectPostgres {
-		var legacyTimestamps bool
-		if err := tx.QueryRowContext(ctx, v129PostgresLegacyTimestamps).Scan(&legacyTimestamps); err != nil {
-			return err
-		}
-		if legacyTimestamps {
-			if _, err := tx.ExecContext(ctx, v118PostgresTimestampsUp); err != nil {
-				return err
-			}
 		}
 	}
 
-	// Older fork databases that used version 117 for secrets still need the upstream job grants.
+	// Fork databases that used version 117 for secrets still need the upstream job grants.
 	return run(
-		v129SQLiteDetect+v129Up+v129SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
-		v129PostgresDetect+v129Up+v129PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+		v118SQLiteUp+v131SQLiteDetect+v131Up+v131SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+		v131PostgresRepair+v131PostgresDetect+v131Up+v131PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
 	)(ctx, tx)
 }

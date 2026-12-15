@@ -21,7 +21,11 @@ func TestManagedEnvironmentRestoresOnlyMaskedSecretValues(t *testing.T) {
 		}}}}))
 	}))
 	t.Cleanup(server.Close)
-	svc := NewService(newSettingsDockerService(t, newSwarmTestDockerClient(t, server)), func(context.Context) error { return nil }, nil, testSecretHooks())
+	svc := NewService(ServiceParams{
+		DockerService: newSettingsDockerService(t, newSwarmTestDockerClient(t, server)),
+		EnsureManager: func(context.Context) error { return nil },
+		Secrets:       testSecretHooks(),
+	})
 	spec := mobySwarm.ServiceSpec{TaskTemplate: mobySwarm.TaskSpec{ContainerSpec: &mobySwarm.ContainerSpec{Env: []string{"PASSWORD=[REDACTED]", "PUBLIC=edited-value"}}}}
 	require.NoError(t, svc.restoreManagedEnvironment(t.Context(), "service-id", &spec))
 	require.Equal(t, []string{"PASSWORD=sensitive-value", "PUBLIC=edited-value"}, spec.TaskTemplate.ContainerSpec.Env)

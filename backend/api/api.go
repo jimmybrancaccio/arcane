@@ -57,6 +57,7 @@ type (
 	HandlerDeps struct {
 		fx.In
 
+		Secrets            *secretsource.Module
 		Project            *project.Module
 		EnvironmentService *environment.EnvironmentService
 		Settings           *settings.Module
@@ -88,7 +89,6 @@ type (
 		Variable           *variable.Module
 		Upload             *upload.Module
 		Health             *health.Module
-		Secrets            *secretsource.Module
 	}
 
 	SetupParams struct {
