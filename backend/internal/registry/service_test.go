@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1"
@@ -24,15 +26,14 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/libtnb/sqlite"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"gorm.io/gorm"
+
 	mobyAuthConfig "github.com/moby/moby/api/pkg/authconfig"
 	mobyRegistry "github.com/moby/moby/api/types/registry"
 	mobySystem "github.com/moby/moby/api/types/system"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/opencontainers/go-digest"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/sys/crypto"
@@ -40,8 +41,8 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/kv"
-	"getarcane.dev/arcane/v3/internal/settings"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/types/v3"
 )
 
@@ -64,7 +65,7 @@ func setupContainerRegistryTestDB(t *testing.T) *database.DB {
 
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&ContainerRegistry{}, &kv.KVEntry{}, &settings.SettingVariable{}))
+	require.NoError(t, db.AutoMigrate(&ContainerRegistry{}, &kvInternal.KVEntry{}, &settingsInternal.SettingVariable{}))
 	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS projects (id text PRIMARY KEY, name text, path text)").Error)
 
 	crypto.InitEncryption(crypto.Config{
@@ -1156,6 +1157,31 @@ func TestContainerRegistryService_InspectImageDigest_DoesNotFallBackToAnonymousO
 	assert.True(t, result.UsedCredential)
 }
 
+// Sub-millisecond retry-after values must not pin every retry to a fixed delay; the jittered exponential backoff applies.
+func TestContainerRegistryService_InspectImageDigest_ShortRetryAfterUsesExponentialBackoff(t *testing.T) {
+	db := setupContainerRegistryTestDB(t)
+
+	var callTimes []time.Time
+	svc := newRegistryTestService(t, db, func(context.Context) (RegistryDaemonClient, error) {
+		return &fakeRegistryDaemonClient{
+			distributionInspectFn: func(ctx context.Context, imageRef string, options mobyClient.DistributionInspectOptions) (mobyClient.DistributionInspectResult, error) {
+				callTimes = append(callTimes, time.Now())
+				return mobyClient.DistributionInspectResult{}, errors.New(
+					"Error response from daemon: toomanyrequests: retry-after: 623.703µs, allowed: 44000/minute",
+				)
+			},
+		}, nil
+	})
+
+	_, err := svc.InspectImageDigest(t.Context(), "ghcr.io/getarcaneapp/agent:latest", nil)
+	require.Error(t, err)
+	require.Len(t, callTimes, 5)
+	firstGap := callTimes[1].Sub(callTimes[0])
+	lastGap := callTimes[4].Sub(callTimes[3])
+	// Jittered gaps are ~500ms then ~1.7s (±30%); a fixed 500ms delay keeps them equal.
+	assert.Greater(t, lastGap, firstGap+digestRetryInitialInterval/2)
+}
+
 // The direct-HTTP fallback must not spend an anonymous request when a stored credential resolves the digest.
 func TestContainerRegistryService_InspectImageDigest_FallbackUsesStoredCredentialsBeforeAnonymous(t *testing.T) {
 	db := setupContainerRegistryTestDB(t)
@@ -1375,7 +1401,7 @@ func TestContainerRegistryService_InspectImageDigest_DoesNotFallbackOnTLSFailure
 }
 
 func TestContainerRegistryService_InspectImageDigest_PreservesDaemonAndFallbackErrors(t *testing.T) {
-	daemonErr := errors.New("Error response from daemon: Not Found")
+	daemonErr := errors.New("Error response from daemon: dial tcp: lookup registry.example.com on [::1]:53: dial udp [::1]:53: socket: address family not supported by protocol")
 	fallbackErr := errors.New("dial tcp: i/o timeout")
 
 	svc := newRegistryTestService(t, setupContainerRegistryTestDB(t), func(context.Context) (RegistryDaemonClient, error) {
@@ -1990,17 +2016,17 @@ func TestClassifyDigestError(t *testing.T) {
 func newRegistryTestService(t *testing.T, db *database.DB, dockerClient registryDaemonGetter, httpClients ...*http.Client) *ContainerRegistryService {
 	t.Helper()
 
-	settingsService, err := settings.NewSettingsService(settings.SettingsServiceParams{
+	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
 		DB:     db,
 		Config: &config.Config{},
-		Env:    settings.Env{},
+		Env:    settingsInternal.Env{},
 	})
 	require.NoError(t, err)
 	return NewContainerRegistryService(ContainerRegistryServiceParams{
 		DB:              db,
 		DockerClient:    dockerClient,
-		KVService:       kv.NewKVService(db),
+		KVService:       kvInternal.NewKVService(db),
 		SettingsService: settingsService,
 		HTTPClient:      slices.Concat(httpClients, []*http.Client{nil})[0],
 	})

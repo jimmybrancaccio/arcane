@@ -11,19 +11,19 @@ import (
 
 	"go.uber.org/fx"
 
-	"getarcane.dev/arcane/v3/internal/activity"
-	"getarcane.dev/arcane/v3/internal/apns"
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
+	apnsInternal "getarcane.dev/arcane/v3/internal/apns"
 	"getarcane.dev/arcane/v3/internal/config"
-	"getarcane.dev/arcane/v3/internal/environment"
-	"getarcane.dev/arcane/v3/internal/gitops"
-	"getarcane.dev/arcane/v3/internal/job"
-	"getarcane.dev/arcane/v3/internal/project"
+	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
+	gitopsInternal "getarcane.dev/arcane/v3/internal/gitops"
+	jobInternal "getarcane.dev/arcane/v3/internal/job"
+	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	"getarcane.dev/arcane/v3/internal/scheduler"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
 	"getarcane.dev/arcane/v3/internal/scheduler/runs"
-	"getarcane.dev/arcane/v3/internal/settings"
-	"getarcane.dev/arcane/v3/internal/system"
-	"getarcane.dev/arcane/v3/internal/volume"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	systemInternal "getarcane.dev/arcane/v3/internal/system"
+	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
 	"getarcane.dev/types/v3"
 )
 
@@ -36,14 +36,14 @@ type (
 		Config    *config.Config
 		Scheduler types.JobScheduler
 
-		Activity    *activity.ActivityService
-		Environment *environment.EnvironmentService
-		JobSchedule *job.JobService
-		Settings    *settings.SettingsService
-		Volume      *volume.VolumeService
-		System      *system.SystemService
-		Projects    *project.Module
-		Apns        *apns.ApnsService
+		Activity    *activityInternal.ActivityService
+		Environment *environmentInternal.EnvironmentService
+		JobSchedule *jobInternal.JobService
+		Settings    *settingsInternal.SettingsService
+		Volume      *volumeInternal.VolumeService
+		System      *systemInternal.SystemService
+		Projects    *projectInternal.Module
+		Apns        *apnsInternal.ApnsService
 
 		AutoUpdate            *flow.Job `name:"auto-update"`
 		ImageUpdateWatcher    *scheduler.ImageUpdateWatcher
@@ -72,23 +72,24 @@ type (
 		AppCtx    context.Context
 		Config    *config.Config
 		Scheduler types.JobScheduler
-		Settings  *settings.SettingsService
-		Apns      *apns.ApnsService
+		Settings  *settingsInternal.SettingsService
+		Apns      *apnsInternal.ApnsService
 
 		SecretDrift            *flow.Job `name:"secret-drift"`
 		ExpiredSessionsCleanup *scheduler.ExpiredSessionsCleanupJob
 		ApnsOutbox             *scheduler.ApnsOutboxJob
 		LdapSync               *scheduler.LdapSyncJob
+		ProviderRefresh        *flow.Job `name:"provider-refresh"`
 	}
 
 	dynamicJobsParams struct {
 		AppCtx      context.Context
 		Config      *config.Config
-		Environment *environment.EnvironmentService
-		JobSchedule *job.JobService
-		Volume      *volume.VolumeService
-		System      *system.SystemService
-		Projects    *project.Module
+		Environment *environmentInternal.EnvironmentService
+		JobSchedule *jobInternal.JobService
+		Volume      *volumeInternal.VolumeService
+		System      *systemInternal.SystemService
+		Projects    *projectInternal.Module
 	}
 
 	startJobSchedulerParams struct {
@@ -101,12 +102,13 @@ type (
 		Coordinator        *runs.Coordinator
 		Workflows          *flow.Engine
 		ImageUpdateWatcher *scheduler.ImageUpdateWatcher
+		MetricsSampler     *scheduler.MetricsSamplerWatcher
 		Analytics          *scheduler.AnalyticsJob
-		JobSchedule        *job.JobService
-		Volume             *volume.VolumeService
-		System             *system.SystemService
-		GitOpsSync         *gitops.GitOpsSyncService
-		Projects           *project.Module
+		JobSchedule        *jobInternal.JobService
+		Volume             *volumeInternal.VolumeService
+		System             *systemInternal.SystemService
+		GitOpsSync         *gitopsInternal.GitOpsSyncService
+		Projects           *projectInternal.Module
 	}
 
 	settingsSubscriptionsParams struct {
@@ -115,7 +117,7 @@ type (
 		Config       *config.Config
 		Scheduler    settingsEffectsScheduler
 		Settings     settingsChangeSubscriber
-		JobSchedule  *job.JobService
+		JobSchedule  *jobInternal.JobService
 
 		AutoUpdate         *flow.Job
 		ImageUpdateWatcher *scheduler.ImageUpdateWatcher
@@ -156,9 +158,12 @@ func startJobScheduler(p startJobSchedulerParams) {
 			}
 			p.GitOpsSync.RegisterAutoSyncJobsOnStartup(ctx)
 			p.GitOpsSync.SubscribeProjectFileChanges()
-			// Image polling only checks the manager's own Docker images.
+			// Image polling and metrics sampling only cover this instance's own Docker host.
 			if p.Config.LocalDockerEnabled {
 				if registerBusWatcherErr := p.Scheduler.RegisterBusWatcher(p.ImageUpdateWatcher, true); registerBusWatcherErr != nil {
+					return registerBusWatcherErr
+				}
+				if registerBusWatcherErr := p.Scheduler.RegisterBusWatcher(p.MetricsSampler, false); registerBusWatcherErr != nil {
 					return registerBusWatcherErr
 				}
 			}
@@ -323,7 +328,7 @@ func registerJobs(params registerJobsParams) error {
 }
 
 func registerManagerJobs(params registerManagerJobsParams) error {
-	for _, job := range []types.SchedulerJob{params.ExpiredSessionsCleanup, params.ApnsOutbox, params.LdapSync, params.SecretDrift} {
+	for _, job := range []types.SchedulerJob{params.ExpiredSessionsCleanup, params.ApnsOutbox, params.LdapSync, params.ProviderRefresh, params.SecretDrift} {
 		if err := params.Scheduler.RegisterJob(job); err != nil {
 			return err
 		}
@@ -334,8 +339,10 @@ func registerManagerJobs(params registerManagerJobsParams) error {
 		})
 	})
 	unsubLDAP := params.Settings.SubscribeSettingsChanges([]string{"ldapEnabled", "ldapSyncInterval"}, rescheduleJob(params.AppCtx, params.Scheduler, params.LdapSync))
+	unsubProviderRefresh := params.Settings.SubscribeSettingsChanges([]string{"providerRefreshEnabled", "providerRefreshInterval"}, rescheduleJob(params.AppCtx, params.Scheduler, params.ProviderRefresh))
 	params.Lifecycle.Append(fx.Hook{
 		OnStop: func(context.Context) error {
+			unsubProviderRefresh()
 			unsubLDAP()
 			unsubAPNs()
 			return nil

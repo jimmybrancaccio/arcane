@@ -2,7 +2,6 @@ package projects
 
 import (
 	"cmp"
-	"encoding/json/v2"
 	"maps"
 	"slices"
 	"strings"
@@ -11,31 +10,12 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
 	composeapi "github.com/docker/compose/v5/pkg/api"
+
 	mobyImage "github.com/moby/moby/api/types/image"
 	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 )
-
-func ParseImageRefsJSON(raw string) []string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	var refs []string
-	if err := json.Unmarshal([]byte(raw), &refs); err != nil {
-		return nil
-	}
-	return refs
-}
-
-func MarshalImageRefsJSON(refs []string) string {
-	if len(refs) == 0 {
-		return ""
-	}
-	data, err := json.Marshal(refs)
-	return kit.Ternary(err != nil, "", string(data))
-}
 
 func ImageRefsFromComposeServices(services composeTypes.Services) []string {
 	serviceNames := slices.Sorted(maps.Keys(services))

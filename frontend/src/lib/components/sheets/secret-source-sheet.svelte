@@ -130,8 +130,10 @@
 			onclick={() => {
 				open = false;
 			}}
-			disabled={busy}>{m.common_cancel()}</Button
+			disabled={busy}
 		>
+			{m.common_cancel()}
+		</Button>
 		<Button type="submit" form="secret-source-form" disabled={busy}>{m.common_save()}</Button>
 	{/snippet}
 </ResponsiveDialog.Root>

@@ -6,11 +6,11 @@
 	import { SvelteSet } from 'svelte/reactivity';
 
 	import { ArcaneButton } from '#lib/components/arcane-button/index.js';
-	import * as Alert from '#lib/components/ui/alert/index.js';
+	import RetryBoundary from '#lib/components/retry-boundary.svelte';
 	import { createVirtualizer } from '#lib/components/ui/virtualizer.svelte.js';
 	import VirtualRows from '#lib/components/virtual-rows.svelte';
 	import { IsMobile } from '#lib/hooks/is-mobile.svelte.js';
-	import { AlertIcon, ArrowDownIcon } from '#lib/icons/index.js';
+	import { ArrowDownIcon } from '#lib/icons/index.js';
 	import { m } from '#lib/paraglide/messages.js';
 	import { cn } from '#lib/utils.js';
 	import { ansiToHtml, nowInstantString } from '#lib/utils/formatting.js';
@@ -75,7 +75,7 @@
 	let lastTimestamp = '';
 	let resumeTimestamp = '';
 	let lastAppend: { from: LogViewerEntry[]; to: LogViewerEntry[]; batch: LogViewerEntry[] } | null = null;
-	let filterCache: { term: string; source: LogViewerEntry[]; result: LogViewerEntry[] } | null = null;
+	let displayCache: { term: string; group: boolean; source: LogViewerEntry[]; result: LogViewerDisplayEntry[] } | null = null;
 
 	const lineCap = $derived(Math.max(1, maxLines));
 
@@ -83,32 +83,25 @@
 		return entry.message.toLowerCase().includes(term) || !!entry.service?.toLowerCase().includes(term);
 	}
 
-	const visibleLogs = $derived.by(() => {
+	const displayLogs = $derived.by(() => {
 		const term = searchTerm.trim().toLowerCase();
-		const source = logs;
-		if (!term) {
-			filterCache = null;
-			return source;
-		}
-
-		const cache = filterCache;
+		const group = groupAdjacentLines && type === 'container';
+		const cache = displayCache;
 		const append = lastAppend;
-		let result: LogViewerEntry[];
-		if (cache && append && cache.term === term && cache.source === append.from && append.to === source) {
-			const firstId = source[0]?.id ?? 0;
-			const added = append.batch.filter((entry) => entry.id >= firstId && matchesSearch(entry, term));
-			const start = cache.result.findIndex((entry) => entry.id >= firstId);
-			const kept = start === -1 ? [] : cache.result.slice(start);
-			result = start === 0 && added.length === 0 ? cache.result : kept.concat(added);
-		} else {
-			result = source.filter((entry) => matchesSearch(entry, term));
-		}
-
-		filterCache = { term, source, result };
+		const reuse =
+			cache &&
+			append &&
+			cache.term === term &&
+			cache.group === group &&
+			cache.source === append.from &&
+			append.to === logs &&
+			append.batch.length < logs.length;
+		const batch = reuse ? append.batch : logs;
+		const added = term ? batch.filter((entry) => matchesSearch(entry, term)) : batch;
+		const result = buildLogDisplayEntries(added, { group, firstId: logs[0]?.id ?? 0, previous: reuse ? cache.result : [] });
+		displayCache = { term, group, source: logs, result };
 		return result;
 	});
-
-	const displayLogs = $derived(buildLogDisplayEntries(visibleLogs, { groupAdjacentLines, type }));
 	const expandedGroups = new SvelteSet<number>();
 	let hasAutoEnabledStructuredView = $state(false);
 	let trimmed = $state(false);
@@ -551,7 +544,7 @@
 				</div>
 			{/if}
 		{:else}
-			<svelte:boundary>
+			<RetryBoundary fallbackClass="p-4">
 				{#if shouldVirtualize}
 					<VirtualRows virtualizer={rowVirtualizer} rows={displayLogs} row={logRow} />
 				{:else}
@@ -559,17 +552,7 @@
 						{@render logRow(displayLog, index)}
 					{/each}
 				{/if}
-
-				{#snippet failed(_renderError: unknown, reset: () => void)}
-					<div class="p-4">
-						<Alert.Root variant="destructive" icon={AlertIcon} heading={m.error_generic()}>
-							<div class="mt-3">
-								<ArcaneButton action="refresh" customLabel={m.common_retry()} onclick={reset} />
-							</div>
-						</Alert.Root>
-					</div>
-				{/snippet}
-			</svelte:boundary>
+			</RetryBoundary>
 		{/if}
 	</div>
 

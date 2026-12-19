@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -33,8 +34,8 @@ import (
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/role"
-	"getarcane.dev/arcane/v3/internal/settings"
+	roleInternal "getarcane.dev/arcane/v3/internal/role"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -55,11 +56,11 @@ type (
 
 	UserService struct {
 		db                   *database.DB
-		roleService          *role.RoleService
+		roleService          *roleInternal.RoleService
 		argon2Params         *Argon2Params
 		argon2Slots          chan struct{}
 		revokeSessionsExcept func(context.Context, *gorm.DB, string, string) error
-		settingsService      *settings.SettingsService
+		settingsService      *settingsInternal.SettingsService
 		userCache            *cache.Cache[string, User]
 		cacheGen             atomic.Uint64
 		cacheFillMu          sync.Mutex
@@ -67,8 +68,8 @@ type (
 
 	UserServiceParams struct {
 		DB                   *database.DB
-		RoleService          *role.RoleService
-		SettingsService      *settings.SettingsService
+		RoleService          *roleInternal.RoleService
+		SettingsService      *settingsInternal.SettingsService
 		RevokeSessionsExcept func(context.Context, *gorm.DB, string, string) error
 	}
 
@@ -100,21 +101,27 @@ const (
 )
 
 var (
-	ErrCannotRemoveLastAdmin = errors.New("cannot remove the last admin user")
-	ErrUsernameRequired      = errors.New("username is required")
-	ErrUsernameTaken         = errors.New("username already in use")
-	ErrEmailTaken            = common.Classify(common.ErrConflict, errors.New("email already in use"))
-	ErrEmailChangeBlocked    = common.Classify(common.ErrForbidden, errors.New("email cannot be changed while OIDC account merging is enabled"))
-	ErrInsufficientPrivilege = errors.New("insufficient privilege to modify this user")
-	ErrLdapManaged           = common.Classify(common.ErrForbidden, errors.New("this account is managed by LDAP; change it in the directory"))
-	ErrLdapUserNotDisabled   = common.Classify(common.ErrForbidden, errors.New("LDAP users must be disabled before they can be deleted"))
-	ErrBackdropTooLarge      = common.Classify(common.ErrValidation, fmt.Errorf("background image must be %d MB or smaller", BackdropMaxBytes>>20))
-	ErrBackdropUnsupported   = common.Classify(common.ErrValidation, errors.New("unsupported image format: only PNG, JPEG and WebP are accepted"))
+	ErrCannotRemoveLastAdmin  = errors.New("cannot remove the last admin user")
+	ErrUsernameRequired       = errors.New("username is required")
+	ErrUsernameTaken          = errors.New("username already in use")
+	ErrEmailTaken             = common.Classify(common.ErrConflict, errors.New("email already in use"))
+	ErrEmailChangeBlocked     = common.Classify(common.ErrForbidden, errors.New("email cannot be changed while OIDC account merging is enabled"))
+	ErrInsufficientPrivilege  = errors.New("insufficient privilege to modify this user")
+	ErrLdapManaged            = common.Classify(common.ErrForbidden, errors.New("this account is managed by LDAP; change it in the directory"))
+	ErrServiceAccountPassword = common.Classify(common.ErrForbidden, errors.New("service accounts cannot have local passwords"))
+	ErrLdapUserNotDisabled    = common.Classify(common.ErrForbidden, errors.New("LDAP users must be disabled before they can be deleted"))
+	ErrBackdropTooLarge       = common.Classify(common.ErrValidation, fmt.Errorf("background image must be %d MB or smaller", BackdropMaxBytes>>20))
+	ErrBackdropUnsupported    = common.Classify(common.ErrValidation, errors.New("unsupported image format: only PNG, JPEG and WebP are accepted"))
 )
 
 func DefaultArgon2Params() *Argon2Params {
+	memory := uint32(64 * 1024)
+	if testing.Testing() {
+		// Exercise real Argon2 hashes without allocating 64 MiB per fixture.
+		memory = 1024
+	}
 	return &Argon2Params{
-		memory:      64 * 1024,
+		memory:      memory,
 		iterations:  3,
 		parallelism: 2,
 		saltLength:  16,
@@ -592,6 +599,9 @@ func (s *UserService) SetPasswordAndRevokeSessionsExcept(ctx context.Context, lo
 			}
 			return fmt.Errorf("failed to load user for password reset: %w", loadPasswordResetUserErr)
 		}
+		if updatedUser.IsServiceAccount {
+			return ErrServiceAccountPassword
+		}
 		if updatedUser.LdapID != nil && s.settingsService.GetBoolSetting(ctx, "ldapEnabled") {
 			return ErrLdapManaged
 		}
@@ -776,17 +786,17 @@ func (s *UserService) grantDefaultAdminRole(ctx context.Context, adminUserID str
 			return nil
 		}
 	}
-	manual := make([]role.UserRoleAssignment, 0, len(assignments)+1)
+	manual := make([]roleInternal.UserRoleAssignment, 0, len(assignments)+1)
 	for _, a := range assignments {
-		if a.Source == role.RoleAssignmentSourceManual {
-			manual = append(manual, role.UserRoleAssignment{RoleID: a.RoleID, EnvironmentID: a.EnvironmentID})
+		if a.Source == roleInternal.RoleAssignmentSourceManual {
+			manual = append(manual, roleInternal.UserRoleAssignment{RoleID: a.RoleID, EnvironmentID: a.EnvironmentID})
 		}
 	}
-	manual = append(manual, role.UserRoleAssignment{
+	manual = append(manual, roleInternal.UserRoleAssignment{
 		RoleID:        authz.BuiltInRoleAdmin,
 		EnvironmentID: nil,
 	})
-	if setUserAssignmentsErr := s.roleService.ReplaceUserAssignments(ctx, adminUserID, role.RoleAssignmentSourceManual, manual); setUserAssignmentsErr != nil {
+	if setUserAssignmentsErr := s.roleService.ReplaceUserAssignments(ctx, adminUserID, roleInternal.RoleAssignmentSourceManual, manual); setUserAssignmentsErr != nil {
 		return fmt.Errorf("failed to grant default admin global role: %w", setUserAssignmentsErr)
 	}
 	slog.InfoContext(ctx, "Default admin granted global Admin role assignment", "userId", adminUserID)
@@ -849,12 +859,18 @@ func (s *UserService) ListUsersPaginated(ctx context.Context, params pagination.
 	}
 
 	result := s.toUserResponseDtos(ctx, users)
-
+	if total, countErr := s.roleService.CountGlobalAdmins(ctx, s.db.DB, ""); countErr == nil && total == 1 {
+		for i := range result {
+			if result[i].IsGlobalAdmin {
+				result[i].CanDelete = false
+			}
+		}
+	}
 	return result, paginationResp, nil
 }
 
 func (s *UserService) ToUserResponseDto(ctx context.Context, u User) (types.User, error) {
-	dto := s.toUserResponseDto(ctx, u)
+	dto := s.toUserResponseDtos(ctx, []User{u})[0]
 	if dto.IsGlobalAdmin {
 		remaining, err := s.roleService.CountGlobalAdmins(ctx, s.db.DB, u.ID)
 		if err != nil {
@@ -867,21 +883,81 @@ func (s *UserService) ToUserResponseDto(ctx context.Context, u User) (types.User
 
 func (s *UserService) toUserResponseDtos(ctx context.Context, users []User) []types.User {
 	result := make([]types.User, len(users))
-	for i, u := range users {
-		result[i] = s.toUserResponseDto(ctx, u)
+	if len(users) == 0 {
+		return result
 	}
-	if total, err := s.roleService.CountGlobalAdmins(ctx, s.db.DB, ""); err == nil && total == 1 {
-		for i := range result {
-			if result[i].IsGlobalAdmin {
-				result[i].CanDelete = false
-			}
+	ids := make([]string, len(users))
+	for i := range users {
+		ids[i] = users[i].ID
+	}
+	assignments := make(map[string][]types.RoleAssignmentSummary)
+	rows, err := s.roleService.ListUserAssignments(ctx, ids...)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to load user assignments", "error", err)
+	}
+	for _, r := range rows {
+		var roleName string
+		if r.Role != nil {
+			roleName = r.Role.Name
 		}
+		assignments[r.UserID] = append(assignments[r.UserID], types.RoleAssignmentSummary{ //exhaustruct:enforce
+			RoleID:        r.RoleID,
+			RoleName:      roleName,
+			EnvironmentID: r.EnvironmentID,
+			ResourceType:  r.ResourceType,
+			ResourceID:    r.ResourceID,
+			Source:        r.Source,
+		})
+	}
+	groups := s.userGroups(ctx, ids)
+	permissions, err := s.roleService.ResolvePermissionsForUsers(ctx, ids)
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to resolve user permissions", "error", err)
+	}
+	for i, u := range users {
+		result[i] = toUserResponseDto(u, assignments[u.ID], groups[u.ID], permissions[u.ID])
 	}
 	return result
 }
 
-func (s *UserService) toUserResponseDto(ctx context.Context, u User) types.User {
-	dto := types.User{
+func (s *UserService) userGroups(ctx context.Context, ids []string) map[string][]types.UserGroupSummary {
+	db := s.db.WithContext(ctx)
+	if m := db.Migrator(); !m.HasTable("groups") || !m.HasTable("group_members") {
+		return nil
+	}
+	var rows []struct {
+		UserID string
+		types.UserGroupSummary
+	}
+	if err := db.Table("group_members AS gm").
+		Select("gm.user_id, g.id, g.name, gm.source").
+		Joins("INNER JOIN groups g ON g.id = gm.group_id").
+		Where("gm.user_id IN ?", ids).
+		Order("g.name ASC, gm.source ASC").
+		Scan(&rows).Error; err != nil {
+		slog.ErrorContext(ctx, "failed to load user group memberships", "error", err)
+		return nil
+	}
+	groups := make(map[string][]types.UserGroupSummary)
+	for _, row := range rows {
+		groups[row.UserID] = append(groups[row.UserID], row.UserGroupSummary)
+	}
+	return groups
+}
+
+func toUserResponseDto(u User, assignments []types.RoleAssignmentSummary, groups []types.UserGroupSummary, ps *authz.PermissionSet) types.User {
+	var lastLogin, avatarURL, backdropURL *string
+	if u.LastLogin != nil {
+		lastLogin = new(u.LastLogin.Format("2006-01-02T15:04:05.999999Z"))
+	}
+	if u.HasAvatar {
+		avatarURL = new(fmt.Sprintf("/api/users/%s/avatar", u.ID))
+	}
+	if u.BackdropHash != nil {
+		// The content hash makes the URL change on every upload, so it can be cached as immutable.
+		backdropURL = new("/api/auth/me/backdrop?v=" + *u.BackdropHash)
+	}
+	return types.User{ //exhaustruct:enforce
 		ID:                     u.ID,
 		Username:               u.Username,
 		DisplayName:            u.DisplayName,
@@ -897,58 +973,16 @@ func (s *UserService) toUserResponseDto(ctx context.Context, u User) types.User 
 		Disabled:               u.Disabled,
 		CreatedAt:              u.CreatedAt.Format("2006-01-02T15:04:05.999999Z"),
 		UpdatedAt:              u.UpdatedAt.Format("2006-01-02T15:04:05.999999Z"),
-		RoleAssignments:        []types.RoleAssignmentSummary{},
-		PermissionsByEnv:       map[string][]string{},
+		RoleAssignments:        assignments,
+		Groups:                 groups,
+		IsGlobalAdmin:          ps.IsGlobalAdmin(),
+		PermissionsByEnv:       permissionSetToMap(ps),
+		ResourcePermissions:    resourcePermissionsToMap(ps),
+		Password:               "",
+		LastLogin:              lastLogin,
+		AvatarURL:              avatarURL,
+		BackdropURL:            backdropURL,
 	}
-	if u.LastLogin != nil {
-		lastLogin := u.LastLogin.Format("2006-01-02T15:04:05.999999Z")
-		dto.LastLogin = &lastLogin
-	}
-	if u.HasAvatar {
-		avatarURL := fmt.Sprintf("/api/users/%s/avatar", u.ID)
-		dto.AvatarURL = &avatarURL
-	}
-	if u.BackdropHash != nil {
-		// The content hash makes the URL change on every upload, so it can be cached as immutable.
-		dto.BackdropURL = new("/api/auth/me/backdrop?v=" + *u.BackdropHash)
-	}
-	if rows, err := s.roleService.ListUserAssignments(ctx, u.ID); err == nil {
-		dto.RoleAssignments = make([]types.RoleAssignmentSummary, len(rows))
-		for i, r := range rows {
-			var roleName string
-			if r.Role != nil {
-				roleName = r.Role.Name
-			}
-			dto.RoleAssignments[i] = types.RoleAssignmentSummary{
-				RoleID:        r.RoleID,
-				RoleName:      roleName,
-				EnvironmentID: r.EnvironmentID,
-				ResourceType:  r.ResourceType,
-				ResourceID:    r.ResourceID,
-				Source:        r.Source,
-			}
-		}
-	}
-	if m := s.db.WithContext(ctx).Migrator(); m.HasTable("groups") && m.HasTable("group_members") {
-		var groups []types.UserGroupSummary
-		if err := s.db.WithContext(ctx).
-			Table("group_members AS gm").
-			Select("g.id AS id, g.name AS name, gm.source AS source").
-			Joins("INNER JOIN groups g ON g.id = gm.group_id").
-			Where("gm.user_id = ?", u.ID).
-			Order("g.name ASC, gm.source ASC").
-			Scan(&groups).Error; err != nil {
-			slog.ErrorContext(ctx, "failed to load user group memberships", "userId", u.ID, "error", err)
-		} else {
-			dto.Groups = groups
-		}
-	}
-	if ps, err := s.roleService.ResolvePermissions(ctx, u.ID); err == nil && ps != nil {
-		dto.IsGlobalAdmin = ps.IsGlobalAdmin()
-		dto.PermissionsByEnv = permissionSetToMap(ps)
-		dto.ResourcePermissions = resourcePermissionsToMap(ps)
-	}
-	return dto
 }
 
 func resourcePermissionsToMap(ps *authz.PermissionSet) map[string][]types.ResourceGrant {

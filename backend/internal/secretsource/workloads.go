@@ -11,10 +11,10 @@ import (
 	"gorm.io/gorm"
 
 	"getarcane.dev/arcane/v3/internal/common"
-	"getarcane.dev/arcane/v3/internal/container"
-	"getarcane.dev/arcane/v3/internal/environment"
-	"getarcane.dev/arcane/v3/internal/project"
-	"getarcane.dev/arcane/v3/internal/swarm"
+	containerInternal "getarcane.dev/arcane/v3/internal/container"
+	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
+	projectInternal "getarcane.dev/arcane/v3/internal/project"
+	swarmInternal "getarcane.dev/arcane/v3/internal/swarm"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/types/v3"
 )
@@ -22,10 +22,10 @@ import (
 type (
 	Workloads struct {
 		service    *Service
-		projects   *project.ProjectService
-		containers *container.ContainerService
-		swarm      *swarm.SwarmService
-		transport  environment.RemoteTransport
+		projects   *projectInternal.ProjectService
+		containers *containerInternal.ContainerService
+		swarm      *swarmInternal.SwarmService
+		transport  environmentInternal.RemoteTransport
 		tunnels    *agent.TunnelRegistry
 	}
 )
@@ -49,11 +49,11 @@ func (w *Workloads) Running(ctx context.Context, target rotationTarget) (bool, e
 			if err != nil {
 				return false, err
 			}
-			return p.RunningCount > 0 || p.Status == project.ProjectStatusRunning, nil
+			return p.RunningCount > 0 || p.Status == projectInternal.ProjectStatusRunning, nil
 		}
 		var result types.ApiResponse[types.Project]
 		err := w.transport.ProxyJSONRequest(ctx, target.EnvironmentID, http.MethodGet, "/api/agents/0/projects/"+url.PathEscape(target.Owner.ID), nil, &result)
-		return result.Data.RunningCount > 0 || result.Data.Status == string(project.ProjectStatusRunning), err
+		return result.Data.RunningCount > 0 || result.Data.Status == string(projectInternal.ProjectStatusRunning), err
 	}
 	if target.EnvironmentID == "0" {
 		c, err := w.containers.GetContainerByReference(ctx, target.Owner.ID)

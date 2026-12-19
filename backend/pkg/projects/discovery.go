@@ -18,7 +18,6 @@ import (
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	"kit.getarcane.app/acfs/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/pkg/workspace"
@@ -64,7 +63,7 @@ var (
 	}
 )
 
-func IsProjectDirectoryEntry(ctx context.Context, entry types.Entry, followSymlinks bool) bool {
+func IsProjectDirectoryEntry(ctx context.Context, entry acfs.Entry, followSymlinks bool) bool {
 	if entry.IsDirectory {
 		return true
 	}
@@ -73,7 +72,7 @@ func IsProjectDirectoryEntry(ctx context.Context, entry types.Entry, followSymli
 		return false
 	}
 
-	resolved, err := acfs.Host{}.Stat(ctx, entry.Path, types.StatOptions{FollowFinal: true})
+	resolved, err := acfs.Host{}.Stat(ctx, entry.Path, acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		return false
 	}
@@ -82,7 +81,7 @@ func IsProjectDirectoryEntry(ctx context.Context, entry types.Entry, followSymli
 }
 
 func IsProjectDirectoryPath(ctx context.Context, path string, followSymlinks bool) (bool, error) {
-	info, err := acfs.Host{}.Stat(ctx, path, types.StatOptions{})
+	info, err := acfs.Host{}.Stat(ctx, path, acfs.StatOptions{})
 	if err != nil {
 		return false, err
 	}
@@ -95,7 +94,7 @@ func IsProjectDirectoryPath(ctx context.Context, path string, followSymlinks boo
 		return false, nil
 	}
 
-	resolved, err := acfs.Host{}.Stat(ctx, path, types.StatOptions{FollowFinal: true})
+	resolved, err := acfs.Host{}.Stat(ctx, path, acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		return false, err
 	}
@@ -325,14 +324,7 @@ func ResolveDirectoryIdentity(path string) (string, error) {
 // ComposeEnvRequiresDirectorySync reports whether the sync's env references files a single-file sync never saves.
 func ComposeEnvRequiresDirectorySync(ctx context.Context, check DirectorySyncCheck) bool {
 	envMap := make(EnvMap)
-	if check.GlobalEnvDirectory != "" {
-		globalEnvPath := filepath.Join(check.GlobalEnvDirectory, GlobalEnvFileName)
-		globalEnv, err := loadCachedEnvFile(ctx, globalEnvFileCache, globalEnvPath+"\x00compose-file-selection", globalEnvPath, envMap)
-		if err != nil {
-			slog.WarnContext(ctx, "Failed to load global env", "path", globalEnvPath, "error", err)
-		}
-		maps.Copy(envMap, globalEnv.values)
-	}
+	mergeGlobalEnv(ctx, check.GlobalEnvDirectory, envMap, nil)
 	if check.EnvContent != nil {
 		parsed, err := ParseProjectEnvContent(*check.EnvContent, envMap)
 		if err != nil {

@@ -14,29 +14,28 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
-	mobyClient "github.com/moby/moby/client"
-	"github.com/samber/mo"
 	"golang.org/x/sync/errgroup"
+
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/docker"
 	"kit.getarcane.app/docker/compat"
 
-	"getarcane.dev/arcane/v3/internal/activity"
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/imageupdate"
-	"getarcane.dev/arcane/v3/internal/network"
+	imageupdateInternal "getarcane.dev/arcane/v3/internal/imageupdate"
+	networkInternal "getarcane.dev/arcane/v3/internal/network"
 	"getarcane.dev/arcane/v3/internal/scheduler/jobcontext"
-	"getarcane.dev/arcane/v3/internal/volume"
-	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	volumeInternal "getarcane.dev/arcane/v3/internal/volume"
+	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/httpx"
-	"getarcane.dev/arcane/v3/pkg/registry"
 	"getarcane.dev/arcane/v3/pkg/rustic"
 	"getarcane.dev/arcane/v3/pkg/selfcontainer"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
-	volumehelper "getarcane.dev/arcane/v3/pkg/volumes"
+	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
 
@@ -44,10 +43,10 @@ type (
 	Service struct {
 		location           *time.Location
 		dockerService      *dockerInternal.DockerClientService
-		activityService    *activity.ActivityService
-		imageUpdateService *imageupdate.ImageUpdateService
-		volumeService      *volume.VolumeService
-		networkService     *network.NetworkService
+		activityService    *activityInternal.ActivityService
+		imageUpdateService *imageupdateInternal.ImageUpdateService
+		volumeService      *volumeInternal.VolumeService
+		networkService     *networkInternal.NetworkService
 		runningPrunes      map[string]string
 		pruneMu            sync.Mutex
 	}
@@ -55,15 +54,15 @@ type (
 	ServiceParams struct {
 		Location           *time.Location
 		DockerService      *dockerInternal.DockerClientService
-		ActivityService    *activity.ActivityService
-		ImageUpdateService *imageupdate.ImageUpdateService
-		VolumeService      *volume.VolumeService
-		NetworkService     *network.NetworkService
+		ActivityService    *activityInternal.ActivityService
+		ImageUpdateService *imageupdateInternal.ImageUpdateService
+		VolumeService      *volumeInternal.VolumeService
+		NetworkService     *networkInternal.NetworkService
 	}
 
 	systemPruneBeginResult struct {
 		activityID string
-		started    mo.Option[struct{}]
+		started    kit.Option[struct{}]
 	}
 
 	pruneResource struct {
@@ -107,7 +106,7 @@ func (s *Service) PruneAll(ctx context.Context, environmentID string, req types.
 		slog.InfoContext(ctx, "System prune already running", "environmentId", environmentID, "activityId", prune.activityID)
 		return &types.PruneAllResult{
 			Success:    true,
-			ActivityID: mo.EmptyableToOption(strings.TrimSpace(prune.activityID)).ToPointer(),
+			ActivityID: kit.NonZeroPtr(strings.TrimSpace(prune.activityID)),
 		}, false, nil
 	}
 
@@ -122,7 +121,7 @@ func (s *Service) PruneAll(ctx context.Context, environmentID string, req types.
 		result := &types.PruneAllResult{
 			Success:    false,
 			Errors:     []string{err.Error()},
-			ActivityID: mo.EmptyableToOption(strings.TrimSpace(prune.activityID)).ToPointer(),
+			ActivityID: kit.NonZeroPtr(strings.TrimSpace(prune.activityID)),
 		}
 		s.completeSystemPruneActivity(ctx, prune.activityID, result)
 		return result, true, err
@@ -136,11 +135,11 @@ func (s *Service) StartPruneAll(ctx context.Context, environmentID string, req t
 		slog.InfoContext(ctx, "System prune already running", "environmentId", environmentID, "activityId", prune.activityID)
 		return &types.PruneAllResult{
 			Success:    true,
-			ActivityID: mo.EmptyableToOption(strings.TrimSpace(prune.activityID)).ToPointer(),
+			ActivityID: kit.NonZeroPtr(strings.TrimSpace(prune.activityID)),
 		}
 	}
 
-	backgroundCtx := s.activityService.Track(activitylib.ActivityRuntimeContext(ctx, nil), prune.activityID)
+	backgroundCtx := s.activityService.Track(activity.ActivityRuntimeContext(ctx, nil), prune.activityID)
 	go func() {
 		defer s.finishSystemPrune(environmentID)
 		s.runSystemPrune(backgroundCtx, req, prune.activityID)
@@ -148,7 +147,7 @@ func (s *Service) StartPruneAll(ctx context.Context, environmentID string, req t
 
 	return &types.PruneAllResult{
 		Success:    true,
-		ActivityID: mo.EmptyableToOption(strings.TrimSpace(prune.activityID)).ToPointer(),
+		ActivityID: kit.NonZeroPtr(strings.TrimSpace(prune.activityID)),
 	}
 }
 
@@ -157,10 +156,10 @@ func (s *Service) beginSystemPrune(ctx context.Context, environmentID string, re
 	defer s.pruneMu.Unlock()
 
 	if activityID, ok := s.runningPrunes[environmentID]; ok {
-		return systemPruneBeginResult{activityID: activityID, started: mo.None[struct{}]()}
+		return systemPruneBeginResult{activityID: activityID, started: kit.None[struct{}]()}
 	}
 
-	localActivity, err := s.activityService.StartActivity(ctx, activity.StartActivityRequest{
+	localActivity, err := s.activityService.StartActivity(ctx, activityInternal.StartActivityRequest{
 		EnvironmentID: environmentID,
 		Type:          types.ActivityTypeSystemPrune,
 		ResourceType:  new("system"),
@@ -180,7 +179,7 @@ func (s *Service) beginSystemPrune(ctx context.Context, environmentID string, re
 	}
 	activityID := kit.Ternary(err != nil, "", kit.FromPtr(localActivity).ID)
 	s.runningPrunes[environmentID] = activityID
-	return systemPruneBeginResult{activityID: activityID, started: mo.Some(struct{}{})}
+	return systemPruneBeginResult{activityID: activityID, started: kit.Some(struct{}{})}
 }
 
 func (s *Service) finishSystemPrune(environmentID string) {
@@ -198,7 +197,7 @@ func (s *Service) runSystemPrune(ctx context.Context, req types.PruneAllRequest,
 		defer mu.Unlock()
 		errs = append(errs, fmt.Sprintf(format, err))
 	}
-	var containers, images, buildCache, volumes, networks types.PruneAllResult
+	var containers, images, buildCache, volumeResult, networks types.PruneAllResult
 
 	if req.Containers != nil && req.Containers.Mode != types.PruneContainerModeNone {
 		s.appendSystemPruneActivityMessage(ctx, activityID, "Pruning containers", 15)
@@ -255,7 +254,7 @@ func (s *Service) runSystemPrune(ctx context.Context, req types.PruneAllRequest,
 			if err != nil {
 				addError("Volume pruning failed: %v", err)
 			}
-			volumes = part
+			volumeResult = part
 			return nil
 		})
 	}
@@ -283,16 +282,16 @@ func (s *Service) runSystemPrune(ctx context.Context, req types.PruneAllRequest,
 	result := &types.PruneAllResult{
 		ContainersPruned:         containers.ContainersPruned,
 		ImagesDeleted:            images.ImagesDeleted,
-		VolumesDeleted:           volumes.VolumesDeleted,
+		VolumesDeleted:           volumeResult.VolumesDeleted,
 		NetworksDeleted:          networks.NetworksDeleted,
-		SpaceReclaimed:           containers.SpaceReclaimed + images.SpaceReclaimed + buildCache.SpaceReclaimed + volumes.SpaceReclaimed,
+		SpaceReclaimed:           containers.SpaceReclaimed + images.SpaceReclaimed + buildCache.SpaceReclaimed + volumeResult.SpaceReclaimed,
 		ContainerSpaceReclaimed:  containers.ContainerSpaceReclaimed,
 		ImageSpaceReclaimed:      images.ImageSpaceReclaimed,
-		VolumeSpaceReclaimed:     volumes.VolumeSpaceReclaimed,
+		VolumeSpaceReclaimed:     volumeResult.VolumeSpaceReclaimed,
 		BuildCacheSpaceReclaimed: buildCache.BuildCacheSpaceReclaimed,
 		Success:                  len(errs) == 0,
 		Errors:                   errs,
-		ActivityID:               mo.EmptyableToOption(strings.TrimSpace(activityID)).ToPointer(),
+		ActivityID:               kit.NonZeroPtr(strings.TrimSpace(activityID)),
 	}
 	slog.InfoContext(
 		ctx,
@@ -330,7 +329,7 @@ func (s *Service) appendSystemPruneActivityMessage(ctx context.Context, activity
 	if activityID == "" {
 		return
 	}
-	if _, err := s.activityService.AppendMessage(ctx, activityID, activity.AppendActivityMessageRequest{
+	if _, err := s.activityService.AppendMessage(ctx, activityID, activityInternal.AppendActivityMessageRequest{
 		Level:    types.ActivityMessageLevelInfo,
 		Message:  message,
 		Progress: &progress,
@@ -349,13 +348,13 @@ func (s *Service) completeSystemPruneActivity(ctx context.Context, activityID st
 		switch {
 		case result.Success && len(result.Errors) == 0:
 			return types.ActivityStatusSuccess, "System prune completed", nil
-		case errors.Is(context.Cause(ctx), activitylib.ErrCanceled):
+		case errors.Is(context.Cause(ctx), activity.ErrCanceled):
 			return types.ActivityStatusCancelled, "System prune cancelled", nil
 		default:
 			return types.ActivityStatusFailed, "System prune completed with errors", new(strings.Join(result.Errors, "; "))
 		}
 	}()
-	if _, err := s.activityService.CompleteActivity(activitylib.ActivityRuntimeContext(ctx, nil), activityID, status, message, errMessage); err != nil {
+	if _, err := s.activityService.CompleteActivity(activity.ActivityRuntimeContext(ctx, nil), activityID, status, message, errMessage); err != nil {
 		slog.DebugContext(ctx, "failed to complete system prune activity", "activityId", activityID, "error", err)
 	}
 }
@@ -390,7 +389,7 @@ func (s *Service) pruneContainers(ctx context.Context, options types.PruneContai
 }
 
 func (s *Service) pruneImages(ctx context.Context, options types.PruneImagesOptions) (types.PruneAllResult, error) {
-	filterArgs := make(mobyClient.Filters).Add("label!", volumehelper.ToolsImageLabel)
+	filterArgs := make(mobyClient.Filters).Add("label!", volumes.ToolsImageLabel)
 	switch options.Mode {
 	case types.PruneImageModeNone:
 		return types.PruneAllResult{}, errors.New("image prune mode none is not allowed")
@@ -541,7 +540,7 @@ func (s *Service) PruneScheduled(ctx context.Context, environmentID string, req 
 	if prune.started.IsAbsent() {
 		return &types.PruneAllResult{
 			Success:    true,
-			ActivityID: mo.EmptyableToOption(prune.activityID).ToPointer(),
+			ActivityID: kit.NonZeroPtr(prune.activityID),
 		}, false, nil
 	}
 	defer s.finishSystemPrune(environmentID)
@@ -549,7 +548,7 @@ func (s *Service) PruneScheduled(ctx context.Context, environmentID string, req 
 		result := &types.PruneAllResult{
 			Success:    false,
 			Errors:     []string{err.Error()},
-			ActivityID: mo.EmptyableToOption(prune.activityID).ToPointer(),
+			ActivityID: kit.NonZeroPtr(prune.activityID),
 		}
 		s.completeSystemPruneActivity(ctx, prune.activityID, result)
 		return result, true, err
@@ -756,9 +755,7 @@ func (s *Service) selectPruneImages(req types.PruneAllRequest, usage mobyClient.
 	var resources []pruneResource
 	for _, item := range usage.Images.Items {
 		if item.Containers > int64(imageRefs[item.ID]) || slices.Contains(item.RepoTags, rustic.DefaultImage) ||
-			slices.Contains(item.RepoTags, volumehelper.ToolsImage("")) ||
-			slices.Contains(item.RepoTags, volumehelper.ToolsImage(registry.DefaultRegistryDomain)) ||
-			slices.Contains(item.RepoTags, strings.TrimPrefix(volumehelper.ToolsImage(registry.DefaultRegistryDomain), registry.DefaultRegistryDomain+"/")) ||
+			slices.ContainsFunc(item.RepoTags, volumes.IsToolsImage) ||
 			(req.Images.Mode == types.PruneImageModeDangling && len(item.RepoTags) > 0) ||
 			(!until.IsZero() && !time.Unix(item.Created, 0).Before(until)) {
 			continue
@@ -793,7 +790,7 @@ func (s *Service) selectPruneVolumes(ctx context.Context, req types.PruneAllRequ
 }
 
 func (s *Service) prepareVolumePlanWithoutUsage(ctx context.Context, req types.PruneAllRequest) (prunePlan, error) {
-	volumes, err := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, cli *mobyClient.Client) (mobyClient.VolumeListResult, error) {
+	volumeList, err := s.dockerService.Call(ctx, dockerInternal.TimeoutDockerAPI, func(ctx context.Context, cli *mobyClient.Client) (mobyClient.VolumeListResult, error) {
 		return cli.VolumeList(ctx, mobyClient.VolumeListOptions{})
 	})
 	if err != nil {
@@ -801,7 +798,7 @@ func (s *Service) prepareVolumePlanWithoutUsage(ctx context.Context, req types.P
 	}
 	isBackupVolume := s.volumeService.BackupVolumeMatcher(ctx)
 	var resources []pruneResource
-	for _, item := range volumes.Items {
+	for _, item := range volumeList.Items {
 		if !volumePrunable(req.Volumes.Mode, item.Name, item.Labels, isBackupVolume) {
 			continue
 		}
@@ -947,7 +944,7 @@ func (s *Service) executePrunePlan(
 			BuildCacheSpaceReclaimed: buildCacheSpace,
 			Success:                  len(errs) == 0,
 			Errors:                   errs,
-			ActivityID:               mo.EmptyableToOption(activityID).ToPointer(),
+			ActivityID:               kit.NonZeroPtr(activityID),
 		}, err
 	}
 	for _, resource := range plan.Resources {

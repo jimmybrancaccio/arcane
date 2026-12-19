@@ -10,13 +10,13 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"github.com/go-openapi/testify/v2/require"
 
 	"kit.getarcane.app/sys/crypto"
 
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/event"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/types/v3"
 )
 
@@ -65,7 +65,7 @@ func newSecretFixture(t *testing.T) (*Service, *secretFixture, types.SecretSourc
 		_ = json.MarshalWrite(w, map[string]any{"secrets": items})
 	}))
 	t.Cleanup(server.Close)
-	service := NewService(db, &config.Config{}, event.NewEventService(db, &config.Config{}, server.Client()))
+	service := NewService(db, &config.Config{}, eventInternal.NewEventService(db, &config.Config{}, server.Client()))
 	source, err := service.SaveSource(
 		t.Context(),
 		"",

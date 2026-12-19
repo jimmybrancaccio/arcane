@@ -78,18 +78,24 @@
 		/>
 		<Button variant="outline" onclick={() => run('plan')} disabled={busy || !sourceId}>{m.plan_secret_setup()}</Button>
 		{#each result?.variables ?? [] as variable (variable.key)}
-			<label class="flex items-center gap-3"
-				><input type="checkbox" value={variable.key} bind:group={keys} disabled={!variable.hasLocalValue} /><span
-					class="font-mono text-sm">{variable.key}</span
-				>{#if !variable.hasLocalValue}<span class="text-sm text-muted-foreground">{m.setup_missing_local_value()}</span
-					>{:else if variable.differs}<span class="text-sm text-muted-foreground">{m.setup_differing_secret()}</span
-					>{:else if variable.existsInInfisical}<span class="text-sm text-muted-foreground">{m.setup_existing_secret()}</span
-					>{/if}</label
-			>
+			<label class="flex items-center gap-3">
+				<input type="checkbox" value={variable.key} bind:group={keys} disabled={!variable.hasLocalValue} /><span
+					class="font-mono text-sm"
+				>
+					{variable.key}
+				</span>{#if !variable.hasLocalValue}<span class="text-sm text-muted-foreground">
+						{m.setup_missing_local_value()}
+					</span>{:else if variable.differs}<span class="text-sm text-muted-foreground">
+						{m.setup_differing_secret()}
+					</span>{:else if variable.existsInInfisical}<span class="text-sm text-muted-foreground">
+						{m.setup_existing_secret()}
+					</span>{/if}
+			</label>
 		{/each}
 		<div class="flex items-center gap-3">
-			<Switch id="setup-replace" bind:checked={replaceExisting} /><Label for="setup-replace">{m.replace_existing_secrets()}</Label
-			>
+			<Switch id="setup-replace" bind:checked={replaceExisting} /><Label for="setup-replace">
+				{m.replace_existing_secrets()}
+			</Label>
 		</div>
 		<div class="flex items-center gap-3">
 			<Switch id="setup-remove" bind:checked={removeLocal} /><Label for="setup-remove">{m.remove_verified_local_values()}</Label>

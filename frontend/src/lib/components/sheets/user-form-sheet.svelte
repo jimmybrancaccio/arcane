@@ -251,9 +251,9 @@
 					<div class="mb-3">
 						<p class="text-xs text-muted-foreground">
 							{m.oidc_synced_role_assignments()}
-							<a href={resolve('/(app)/system/authentication')} class="ml-1 text-primary-text underline"
-								>{m.users_role_assignments_oidc_link()}</a
-							>
+							<a href={resolve('/(app)/system/authentication')} class="ml-1 text-primary-text underline">
+								{m.users_role_assignments_oidc_link()}
+							</a>
 						</p>
 						<div class="mt-2 flex flex-wrap gap-2">
 							{#each oidcAssignments as assignment (`${assignment.source}-${assignment.roleId}-${assignment.environmentId ?? 'global'}`)}
@@ -272,7 +272,6 @@
 				{/if}
 			</div>
 		</IfPermitted>
-		<!-- fallow-ignore-next-line code-duplication -- per-sheet footer wrapper ({#snippet footer} -> shared SheetFooterActions); ResponsiveDialog requires a footer snippet in each sheet -->
 	</form>
 
 	{#snippet footer()}
@@ -280,7 +279,7 @@
 			bind:open
 			onCancel={() => handleOpenChange(false)}
 			cancelDisabled={isLoading}
-			submitAction={isEditMode ? 'save' : 'create'}
+			editing={isEditMode}
 			submitDisabled={isLoading}
 			submitLoading={isLoading}
 			onSubmit={handleSubmit}

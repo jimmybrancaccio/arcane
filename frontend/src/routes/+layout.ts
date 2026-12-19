@@ -15,7 +15,7 @@ import { appVersionQuery } from '#lib/query/system.js';
 import { isSessionCancelledError } from '#lib/services/api-service.js';
 import { authService } from '#lib/services/auth-service.js';
 import { toAppVersionInformation } from '#lib/services/version-service.js';
-import { clientStream } from '#lib/stores/client-stream.svelte.js';
+import { clientStream } from '#lib/stores/client-stream.js';
 import settingsStore from '#lib/stores/config-store.svelte.js';
 import { environmentStore, LOCAL_DOCKER_ENVIRONMENT_ID } from '#lib/stores/environment.store.svelte.js';
 import { featureStore } from '#lib/stores/features.store.svelte.js';
@@ -246,7 +246,10 @@ export const load: LayoutLoad = async ({ url, depends }) => {
 				)
 			)
 		);
-		const podmanStatusDiscovery = Promise.race([podmanStatusRequest, afterDiscoveryTimeout()]);
+		// Podman lists need discovery before they can distinguish an empty host from a slow one.
+		const podmanStatusDiscovery = url.pathname.startsWith('/podman/')
+			? podmanStatusRequest
+			: Promise.race([podmanStatusRequest, afterDiscoveryTimeout()]);
 		const [loadedSettings, discoveredSwarmStatus, discoveredPodmanStatuses, loadedPermissionsManifest] = await Promise.all([
 			settingsRequest,
 			swarmStatusDiscovery,

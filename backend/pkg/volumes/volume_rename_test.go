@@ -7,11 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyVolume "github.com/moby/moby/api/types/volume"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func newTestDockerClient(t *testing.T, server *httptest.Server) *mobyClient.Client {
@@ -62,7 +63,7 @@ func TestPlanRenamePreservesStandaloneVolumeConfiguration(t *testing.T) {
 		DockerClient: newTestDockerClient(t, server),
 		OldName:      "source-data",
 		NewName:      "renamed-data",
-		ToolsImage:   ToolsImage(""),
+		ToolsImage:   ToolsImage{},
 	})
 	require.NoError(t, err)
 

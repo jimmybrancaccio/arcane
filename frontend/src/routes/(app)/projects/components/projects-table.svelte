@@ -344,12 +344,13 @@
 		<a
 			class="font-medium hover:underline"
 			href={resolve(`/(app)/projects/[projectId]?env=${encodeURIComponent(item.environmentId)}`, { projectId: item.id })}
-			>{item.name}</a
 		>
+			{item.name}
+		</a>
 		{#if item.isArchived}
-			<span class="rounded-xl bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground"
-				>{m.projects_archived_badge()}</span
-			>
+			<span class="rounded-xl bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+				{m.projects_archived_badge()}
+			</span>
 		{/if}
 	</div>
 {/snippet}
@@ -407,7 +408,7 @@
 				<span class="inline-flex items-center gap-1.5">
 					<Badge variant={getStatusVariant(item.status)} minWidth="20">{capitalizeFirstLetter(item.status)}</Badge>
 					{#if item.configurationError}
-						<AlertIcon class="size-4 text-warning" aria-label={m.env_file_unreadable_title()} />
+						<AlertIcon class="size-4 text-warning" aria-hidden={false} aria-label={m.env_file_unreadable_title()} />
 					{/if}
 				</span>
 			</ArcaneTooltip.Trigger>

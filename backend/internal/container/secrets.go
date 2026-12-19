@@ -12,7 +12,7 @@ import (
 
 	kit "kit.getarcane.app"
 
-	"getarcane.dev/arcane/v3/internal/event"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/types/v3"
 )
 
@@ -61,7 +61,7 @@ func (s *ContainerService) recreateContainer(
 	newHostConfig *mobyContainer.HostConfig,
 	networkingConfig *mobyNetwork.NetworkingConfig,
 	apiVersion string,
-	eventType event.EventType,
+	eventType eventInternal.EventType,
 	user types.Actor,
 ) (string, error) {
 	containerName := strings.TrimPrefix(containerInfo.Name, "/")

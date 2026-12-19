@@ -19,6 +19,7 @@
 	import IconImage from '#lib/components/icon-image.svelte';
 	import IfPermitted from '#lib/components/if-permitted.svelte';
 	import ImageUpdateItem from '#lib/components/image-update-item.svelte';
+	import { getUsageTone } from '#lib/components/metric-ring.svelte';
 	import { EmptyState } from '#lib/components/states/index.js';
 	import * as Alert from '#lib/components/ui/alert/index.js';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -72,7 +73,7 @@
 		listScopes,
 		rowKey
 	} from '#lib/utils/environments.js';
-	import { formatDateTimeShort } from '#lib/utils/formatting.js';
+	import { bytes, formatDateTimeShort } from '#lib/utils/formatting.js';
 	import { quadletUnitHref } from '#lib/utils/podman.js';
 	import { userPreferenceState } from '#lib/utils/user-preferences.js';
 
@@ -85,7 +86,6 @@
 		getContainerDisplayName,
 		getProjectName,
 		getStateBadgeVariant,
-		getUsageTone,
 		getContainerStatusLabel,
 		type ActionStatus
 	} from '../container-table.helpers';
@@ -281,7 +281,9 @@
 		}
 		const cpuVisible = columnVisibility['cpuUsage'] !== false;
 		const memoryVisible = columnVisibility['memoryUsage'] !== false;
-		const statsVisible = cpuVisible || memoryVisible || viewMode === 'grid';
+		// The network columns and card fields are hidden by default.
+		const networkVisible = ['networkRx', 'networkTx'].some((id) => columnVisibility[id] === true || mobileFieldVisibility[id]);
+		const statsVisible = cpuVisible || memoryVisible || networkVisible || viewMode === 'grid';
 
 		if (!statsVisible) {
 			return new Set<string>();
@@ -323,6 +325,14 @@
 	}
 
 	const activeUpdateKeys = $derived(activityStore.activeUpdateKeys);
+
+	function networkRateLabel(item: ContainerSummary, field: 'networkRxBytesPerSecond' | 'networkTxBytesPerSecond'): string {
+		if (item.state !== 'running') return m.common_na();
+		const rate = (resourceSortActive ? item.resourceSample : statsManager.getSample(rowKey(item)))?.[field];
+		if (rate !== undefined) return m.bytes_per_second({ value: bytes.format(rate) ?? '' });
+		if (resourceSortActive ? !item.resourceSample : statsManager.hasError(rowKey(item))) return m.common_unavailable();
+		return '—';
+	}
 
 	function getRowActionStatus(item: ContainerRow): ActionStatus {
 		return actionStatus[rowKey(item)] || (activeUpdateKeys.has(`${item.environmentId}:${item.id}`) ? 'updating' : '');
@@ -489,6 +499,26 @@
 			cell: MemoryCell
 		},
 		{
+			id: 'networkRx',
+			accessorFn: (row) => row.resourceSample?.networkRxBytesPerSecond,
+			title: m.network_received(),
+			sortable: false,
+			align: 'center',
+			card: 'field',
+			cell: NetworkRxCell,
+			hidden: true
+		},
+		{
+			id: 'networkTx',
+			accessorFn: (row) => row.resourceSample?.networkTxBytesPerSecond,
+			title: m.network_sent(),
+			sortable: false,
+			align: 'center',
+			card: 'field',
+			cell: NetworkTxCell,
+			hidden: true
+		},
+		{
 			accessorKey: 'status',
 			title: m.common_status(),
 			card: 'footerEnd',
@@ -542,6 +572,8 @@
 		{ id: 'updates', label: m.updates(), defaultVisible: true },
 		{ id: 'cpuUsage', label: m.cpu_usage(), defaultVisible: false },
 		{ id: 'memoryUsage', label: m.memory_usage(), defaultVisible: false },
+		{ id: 'networkRx', label: m.network_received(), defaultVisible: false },
+		{ id: 'networkTx', label: m.network_sent(), defaultVisible: false },
 		{ id: 'status', label: m.common_status(), defaultVisible: true },
 		{ id: 'image', label: m.common_image(), defaultVisible: true },
 		{
@@ -771,6 +803,14 @@
 	{/if}
 {/snippet}
 
+{#snippet NetworkRxCell({ item }: { item: ContainerSummary })}
+	<span class="text-sm whitespace-nowrap tabular-nums">{networkRateLabel(item, 'networkRxBytesPerSecond')}</span>
+{/snippet}
+
+{#snippet NetworkTxCell({ item }: { item: ContainerSummary })}
+	<span class="text-sm whitespace-nowrap tabular-nums">{networkRateLabel(item, 'networkTxBytesPerSecond')}</span>
+{/snippet}
+
 {#snippet PortsCell({ item, view }: { item: ContainerRow; view: TableViewMode })}
 	{#if view === 'list' || (item.ports?.length ?? 0) > 0}
 		<PortBadge
@@ -789,7 +829,7 @@
 		{#if view === 'grid'}
 			<ClockIcon class="size-3.5 shrink-0" />
 		{:else if health}
-			<HealthIcon class="size-4 shrink-0 {health.class}" aria-label={health.label()} />
+			<HealthIcon class="size-4 shrink-0 {health.class}" aria-hidden={false} aria-label={health.label()} />
 		{/if}
 		<span class="truncate">{item.status?.replace(HEALTH_SUFFIX, '')}</span>
 	</span>
@@ -873,8 +913,9 @@
 					class="block w-0 min-w-full truncate font-mono text-xs text-muted-foreground hover:text-foreground hover:underline"
 					title={item.image}
 					href={resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(item.environmentId)}`, { imageId: item.imageId })}
-					>{item.image}</a
 				>
+					{item.image}
+				</a>
 			</div>
 		</div>
 	{/if}
@@ -1097,6 +1138,20 @@
 				icon: ClockIcon,
 				iconVariant: 'purple' as const,
 				show: mobileFieldVisibility['memoryUsage'] ?? false
+			},
+			{
+				label: m.network_received(),
+				getValue: (item: ContainerSummary) => networkRateLabel(item, 'networkRxBytesPerSecond'),
+				icon: NetworksIcon,
+				iconVariant: 'sky' as const,
+				show: mobileFieldVisibility['networkRx'] ?? false
+			},
+			{
+				label: m.network_sent(),
+				getValue: (item: ContainerSummary) => networkRateLabel(item, 'networkTxBytesPerSecond'),
+				icon: NetworksIcon,
+				iconVariant: 'sky' as const,
+				show: mobileFieldVisibility['networkTx'] ?? false
 			}
 		]}
 		footer={(mobileFieldVisibility['created'] ?? false)

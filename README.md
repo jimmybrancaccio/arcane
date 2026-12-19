@@ -6,7 +6,10 @@
 
 <div align="center">
 
-  <img src=".github/assets/img/arcane-full-trace-fill.svg" alt="Arcane Logo" width="500" />
+  <picture>
+    <source media="(max-width: 540px)" srcset=".github/assets/img/arcane-trace-fill.svg" width="128" />
+    <img src=".github/assets/img/arcane-full-trace-fill.svg" alt="Arcane" width="500" />
+  </picture>
   <p>Modern Docker Management, Designed for Everyone.</p>
 
 <a title="Crowdin" target="_blank" href="https://crowdin.com/project/arcane-docker-management"><img src="https://badges.crowdin.net/arcane-docker-management/localized.svg"></a>
@@ -39,7 +42,7 @@ The manager holds Infisical credentials and resolves values for local Docker and
 
 Drift checks run every five minutes. Automatic rollout is disabled by default and skips stopped workloads; otherwise, use **Apply secret changes**. A failed automatic attempt requires manual retry or a subsequent secret change. Review service rollout status after applying changes.
 
-Before upgrading from patched v3.1.1 or v3.2.1, back up the Arcane database. To roll back to the older patched image, restore that pre-upgrade database backup before starting the older image.
+Before upgrading from patched v3.1.1, v3.2.1, or v3.3.1, back up the Arcane database. To roll back to the older patched image, restore that pre-upgrade database backup before starting the older image.
 
 This implementation adapts the Infisical work from [goodelyfe/arcane](https://github.com/goodelyfe/arcane/tree/30229db65f9a51d0f5675acb21e829154a73d6c3). Dockhand's workflow informed the interface behavior; its implementation was not copied.
 

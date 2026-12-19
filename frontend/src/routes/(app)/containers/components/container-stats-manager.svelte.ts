@@ -7,7 +7,7 @@ import type { ReconnectingWebSocket } from '#lib/utils/ws.js';
 
 /** The server samples at most this many containers per environment stream. */
 const MAX_SUBSCRIBED_CONTAINERS = 500;
-export const SAMPLE_HISTORY_LIMIT = 60;
+const SAMPLE_HISTORY_LIMIT = 60;
 
 interface EnvironmentStream {
 	ws: ReconnectingWebSocket<ContainerResourceSampleBatch>;
@@ -16,6 +16,7 @@ interface EnvironmentStream {
 
 /** One batched stats socket per environment; samples are keyed by table row key. */
 export class ContainerStatsManager {
+	// oxvelte-disable-next-line svelte/prefer-svelte-reactivity -- Stream lifecycle must not retrigger synchronization.
 	private streams = new Map<string, EnvironmentStream>();
 	private samples = new SvelteMap<string, ContainerResourceSample>();
 	private history = new SvelteMap<string, ContainerResourceSample[]>();
@@ -50,7 +51,7 @@ export class ContainerStatsManager {
 
 	/** Table row keys; each container is sampled on its row's environment stream. */
 	set targetIds(value: Set<string>) {
-		const byEnvironment = new Map(
+		const byEnvironment = new SvelteMap(
 			Array.from(
 				Map.groupBy(
 					[...value].flatMap((key) => {
@@ -61,7 +62,7 @@ export class ContainerStatsManager {
 				),
 				([environmentId, entries]): [string, Map<string, string>] => [
 					environmentId,
-					new Map(entries.map((entry) => [entry.id, entry.key]))
+					new SvelteMap(entries.map((entry) => [entry.id, entry.key]))
 				]
 			)
 		);

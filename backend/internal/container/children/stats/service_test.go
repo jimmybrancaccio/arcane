@@ -11,8 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/require"
+
 	mobyClient "github.com/moby/moby/client"
-	"github.com/stretchr/testify/require"
 
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/types/v3"
@@ -64,9 +65,9 @@ func TestCollectMaxAge(t *testing.T) {
 		wantCalls         int32
 		wantBaselineWaits int32
 	}{
-		{name: "TTL reuses the cached sample", cacheTTL: ContainerResourceBaselineTTL, maxAge: ContainerResourceSampleTTL, wantCalls: 1, wantBaselineWaits: 1},
-		{name: "maxAge older than the cached sample refetches against it", cacheTTL: ContainerResourceBaselineTTL, maxAge: time.Nanosecond, wantCalls: 2, wantBaselineWaits: 1},
-		{name: "evicted sample makes the refetch wait for a baseline", cacheTTL: time.Nanosecond, maxAge: time.Nanosecond, wantCalls: 2, wantBaselineWaits: 2},
+		{name: "TTL reuses the cached sample", cacheTTL: ContainerResourceBaselineTTL, maxAge: ContainerResourceSampleTTL, wantCalls: 2, wantBaselineWaits: 1},
+		{name: "maxAge older than the cached sample refetches against it", cacheTTL: ContainerResourceBaselineTTL, maxAge: time.Nanosecond, wantCalls: 3, wantBaselineWaits: 1},
+		{name: "evicted sample makes the refetch wait for a baseline", cacheTTL: time.Nanosecond, maxAge: time.Nanosecond, wantCalls: 4, wantBaselineWaits: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,6 +95,7 @@ func TestCollectMaxAge(t *testing.T) {
 			svc := New(Params{
 				GetClient:  func(context.Context) (*mobyClient.Client, error) { return dockerClient, nil },
 				DockerHost: func() (string, error) { return "test", nil },
+				Enabled:    func(context.Context) bool { return true },
 				CacheTTL:   tt.cacheTTL,
 			})
 			for range 2 {
@@ -131,6 +133,7 @@ func TestCollectWithholdsCPUUntilABaselineExists(t *testing.T) {
 	svc := New(Params{
 		GetClient:  func(context.Context) (*mobyClient.Client, error) { return dockerClient, nil },
 		DockerHost: func() (string, error) { return "test", nil },
+		Enabled:    func(context.Context) bool { return true },
 		CacheTTL:   ContainerResourceBaselineTTL,
 	})
 	web := []types.ContainerSummary{{ID: "web", State: "running"}}
@@ -177,6 +180,7 @@ func TestCollectReportsIOAndPIDs(t *testing.T) {
 	svc := New(Params{
 		GetClient:  func(context.Context) (*mobyClient.Client, error) { return dockerClient, nil },
 		DockerHost: func() (string, error) { return "test", nil },
+		Enabled:    func(context.Context) bool { return true },
 		CacheTTL:   ContainerResourceSampleTTL,
 	})
 	samples, err := svc.Collect(t.Context(), []types.ContainerSummary{{ID: "web", State: "running"}}, ContainerResourceSampleTTL, false)

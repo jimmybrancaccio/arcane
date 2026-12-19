@@ -10,6 +10,7 @@ import type { Template } from '#lib/types/template.js';
 import type { ProjectEditorLayout } from '#lib/types/user.js';
 import { handleApiResultWithCallbacks } from '#lib/utils/api.js';
 import { tryCatch } from '#lib/utils/try-catch.js';
+import { workspaceFileBasename } from '#lib/utils/workspace-files.js';
 
 export type ConvertedDockerRun = {
 	dockerCompose: string;
@@ -42,15 +43,26 @@ export const templateBtnClass = arcaneButtonVariants({
 export const composeTreeSplitProps = {
 	variant: 'gap',
 	handleSize: 12,
-	firstClass: 'flex min-h-0 flex-col',
+	firstClass: 'flex min-h-0 flex-col data-stacked:max-h-[30%] data-stacked:flex-initial',
 	secondClass: 'flex min-h-0 flex-col',
 	minSize: 200,
 	maxSize: 480,
 	minSecondSize: 360,
 	defaultRatio: 0.22,
-	stackBelow: 1024,
+	stackBelow: 'auto',
 	fitFirst: true
 } as const;
+
+// Tab keys are fixed names (compose, env, ...) or `file:<relativePath>`.
+export function composeWorkspaceTabs(keys: string[], fixedNames: Record<string, string>, fixedIconClass: Record<string, string>) {
+	return keys.map((key) => ({
+		key,
+		label: fixedNames[key] ?? workspaceFileBasename(key.slice(5)),
+		title: fixedNames[key] ?? key.slice(5),
+		iconClass: fixedIconClass[key] ?? 'text-muted-foreground',
+		pending: false
+	}));
+}
 
 export type ProjectEditorLayoutMode = Exclude<ProjectEditorLayout, 'auto'>;
 

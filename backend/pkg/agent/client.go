@@ -15,7 +15,7 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/cenkalti/backoff/v5"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/coder/websocket"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,7 +42,6 @@ const (
 )
 
 var (
-
 	// errTunnelRegistrationTimeout marks a manager that accepted the connection but never answered registration.
 	errTunnelRegistrationTimeout     = errors.New("timed out waiting for tunnel registration response")
 	errTunnelRegistrationRejected    = errors.New("manager rejected tunnel registration")
@@ -289,7 +288,9 @@ func (c *TunnelClient) serveTunnelSession(ctx context.Context, conn TunnelConnec
 			tunnelCapabilityProjectTransferV1,
 			TunnelCapabilityProjectTransfer,
 			TunnelCapabilitySecrets,
+			tunnelCapabilityProjectLogResume,
 			TunnelCapabilityDiagnosticsProfiling,
+			TunnelCapabilityVolumeContainerNames,
 			tunnelCapabilityMuxWindowPrefix + strconv.Itoa(streamWindowMiB),
 			tunnelCapabilityReadinessLease,
 		},

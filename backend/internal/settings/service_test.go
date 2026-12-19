@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	"kit.getarcane.app/sys/crypto"
@@ -374,6 +374,25 @@ func TestSettingsServiceUpdateSettingsAllowsTrivyServerChangeWithReplacementToke
 	current := svc.GetSettingsConfig()
 	require.Equal(t, "https://replacement.example.com", current.TrivyServerUrl.Value)
 	require.Equal(t, "new-trivy-token", current.TrivyServerToken.Value)
+}
+
+func TestSettingsServiceUpdateSettingsDropsStoredTrivyTokenOnBlankReentry(t *testing.T) {
+	ctx := t.Context()
+	db := setupSettingsTestDB(t)
+	svc, err := newSettingsServiceForTest(t, ctx, db)
+	require.NoError(t, err)
+	require.NoError(t, svc.UpdateSetting(ctx, "trivyServerUrl", "https://trivy.example.com"))
+	require.NoError(t, svc.UpdateSetting(ctx, "trivyServerToken", "old-trivy-token"))
+
+	err = svc.UpdateSettings(ctx, types.SettingsUpdate{
+		"trivyServerUrl":   "https://attacker.example.com",
+		"trivyServerToken": " ",
+	})
+	require.NoError(t, err)
+
+	current := svc.GetSettingsConfig()
+	require.Equal(t, "https://attacker.example.com", current.TrivyServerUrl.Value)
+	require.Empty(t, strings.TrimSpace(current.TrivyServerToken.Value))
 }
 
 func TestSettingsServiceUpdateSettingsAllowsClearingTrivyServerWithStoredToken(t *testing.T) {
@@ -1472,11 +1491,11 @@ func TestSettingsServiceUpdateSettingsValidatesProjectsDirectories(t *testing.T)
 	entries, err := svc.ProjectsDirectories()
 	require.NoError(t, err)
 	require.Equal(t, []types.ProjectsDirectoryEntry{{Path: extra, Enabled: true}}, entries)
-	require.NoDirExists(t, extra)
+	require.DirNotExists(t, extra)
 
 	err = svc.UpdateSettings(ctx, types.SettingsUpdate{"projectsDirectory": filepath.Join(extra, "primary")})
 	require.ErrorIs(t, err, common.ErrValidation)
-	require.NoDirExists(t, extra)
+	require.DirNotExists(t, extra)
 }
 
 func TestSettingsService_AggregateEnvironmentSettingsKeepsEnvironmentBreakdown(t *testing.T) {
