@@ -75,6 +75,6 @@ func (s *ProjectService) RemoveVerifiedSecrets(ctx context.Context, opts SecretC
 			return backupErr
 		}
 	}
-	_, err = s.updateProject(ctx, opts.ProjectID, nil, nil, &content, nil, opts.Actor)
+	_, err = s.updateProject(ctx, opts.ProjectID, types.ProjectEdit{EnvContent: &content}, opts.Actor)
 	return err
 }

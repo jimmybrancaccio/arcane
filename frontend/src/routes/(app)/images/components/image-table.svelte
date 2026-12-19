@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { toast } from 'svelte-sonner';
+	import { SvelteMap } from 'svelte/reactivity';
 
 	import ArcaneTable from '#lib/components/arcane-table/arcane-table.svelte';
 	import UniversalMobileCard from '#lib/components/arcane-table/cards/universal-mobile-card.svelte';
@@ -136,7 +137,7 @@
 	const pagePullTags = $derived(new Map(images.data.map((image) => [rowKey(image), pullableTag(image)])));
 
 	function resolvePullTags(ids: string[]) {
-		const tags = new Map<string, string>();
+		const tags = new SvelteMap<string, string>();
 		for (const id of ids) {
 			const tag = pagePullTags.has(id) ? pagePullTags.get(id) : selectedPullTags.get(id);
 			if (tag) tags.set(id, tag);
@@ -393,8 +394,9 @@
 			<a
 				class="font-medium whitespace-nowrap hover:underline"
 				href={resolve(`/(app)/images/[imageId]?env=${encodeURIComponent(item.environmentId)}`, { imageId: item.id })}
-				>{item.repo}</a
 			>
+				{item.repo}
+			</a>
 		{:else}
 			<span class="text-muted-foreground italic">{m.images_untagged()}</span>
 		{/if}

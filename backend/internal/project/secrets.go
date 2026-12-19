@@ -9,7 +9,7 @@ import (
 
 	composeTypes "github.com/compose-spec/compose-go/v2/types"
 
-	"kit.getarcane.app/docker/types"
+	"kit.getarcane.app/docker"
 
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/arcane/v3/pkg/redact"
@@ -65,9 +65,9 @@ func (s *ProjectService) beginSecretDeployment(ctx context.Context, projectID st
 	}
 	mask := redact.NewRedactor(values)
 	var writer io.WriteCloser
-	if progress, ok := ctx.Value(types.ProgressWriterKey{}).(io.Writer); ok {
+	if progress, ok := ctx.Value(docker.ProgressWriterKey{}).(io.Writer); ok {
 		writer = mask.Writer(progress)
-		ctx = context.WithValue(ctx, types.ProgressWriterKey{}, io.Writer(writer))
+		ctx = context.WithValue(ctx, docker.ProgressWriterKey{}, io.Writer(writer))
 	}
 	return ctx, func(deployErr error) error {
 		if writer != nil {

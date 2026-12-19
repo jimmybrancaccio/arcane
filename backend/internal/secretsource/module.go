@@ -7,12 +7,12 @@ import (
 	"go.uber.org/fx"
 
 	"getarcane.dev/arcane/v3/internal/config"
-	"getarcane.dev/arcane/v3/internal/container"
-	"getarcane.dev/arcane/v3/internal/environment"
+	containerInternal "getarcane.dev/arcane/v3/internal/container"
+	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
 	"getarcane.dev/arcane/v3/internal/middleware"
-	"getarcane.dev/arcane/v3/internal/project"
+	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	"getarcane.dev/arcane/v3/internal/scheduler/flow"
-	"getarcane.dev/arcane/v3/internal/swarm"
+	swarmInternal "getarcane.dev/arcane/v3/internal/swarm"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
@@ -27,10 +27,10 @@ type (
 	Params struct {
 		fx.In
 		Service    *Service
-		Projects   *project.ProjectService
-		Containers *container.ContainerService
-		Swarm      *swarm.SwarmService
-		Transport  environment.RemoteTransport
+		Projects   *projectInternal.ProjectService
+		Containers *containerInternal.ContainerService
+		Swarm      *swarmInternal.SwarmService
+		Transport  environmentInternal.RemoteTransport
 		Tunnels    *agent.TunnelRegistry
 	}
 )

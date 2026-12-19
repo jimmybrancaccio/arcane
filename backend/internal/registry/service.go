@@ -24,7 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
-	"github.com/cenkalti/backoff/v5"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
 	"github.com/distribution/reference"
@@ -33,10 +33,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
-	mobyRegistry "github.com/moby/moby/api/types/registry"
-	mobyClient "github.com/moby/moby/client"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/samber/mo"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -44,22 +41,26 @@ import (
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 
+	mobyRegistry "github.com/moby/moby/api/types/registry"
+	mobyClient "github.com/moby/moby/client"
+
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
 	"kit.getarcane.app/docker/compat"
 	"kit.getarcane.app/normalization"
 	kitregistry "kit.getarcane.app/registry"
+	"kit.getarcane.app/semver"
 	"kit.getarcane.app/sys/crypto"
+	"kit.getarcane.app/updater"
 	"kit.getarcane.app/updater/digest"
 	"kit.getarcane.app/updater/refs"
 	"kit.getarcane.app/updater/registry"
-	updatertypes "kit.getarcane.app/updater/types"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/kv"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
 	"getarcane.dev/arcane/v3/internal/registry/children/browse"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/logging"
 	"getarcane.dev/arcane/v3/pkg/pagination"
@@ -67,6 +68,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/arcane/v3/pkg/update"
 	"getarcane.dev/arcane/v3/pkg/validation"
+	"getarcane.dev/arcane/v3/pkg/volumes"
 	"getarcane.dev/types/v3"
 )
 
@@ -149,8 +151,8 @@ type (
 		distributionUnsupported *cache.Cache[any, bool]
 		daemonRegistryConfigs   *cache.Cache[any, *mobyRegistry.ServiceConfig]
 		distributionHTTPClient  *http.Client
-		kvService               *kv.KVService
-		settingsService         *settings.SettingsService
+		kvService               *kvInternal.KVService
+		settingsService         *settingsInternal.SettingsService
 		browse                  *browse.Service
 		ecrRefreshGroup         singleflight.Group
 		configVersion           atomic.Uint64
@@ -160,8 +162,8 @@ type (
 		DB              *database.DB
 		DockerClient    registryDaemonGetter
 		Engine          engineCompatibilityGetter
-		KVService       *kv.KVService
-		SettingsService *settings.SettingsService
+		KVService       *kvInternal.KVService
+		SettingsService *settingsInternal.SettingsService
 		HTTPClient      *http.Client
 	}
 )
@@ -992,17 +994,11 @@ func (s *ContainerRegistryService) InspectImageDigest(
 		}
 		if IsRateLimitErrorString(daemonErr.Error()) {
 			slog.DebugContext(ctx, "rate limited by registry", "registry", parts.RegistryHost, "imageRef", parts.NormalizedRef)
-			_, retryAfter, _ := strings.Cut(strings.ToLower(daemonErr.Error()), "retry-after:")
-			retryAfter, _, _ = strings.Cut(retryAfter, ",")
-			wait, parseErr := time.ParseDuration(strings.TrimSpace(retryAfter))
-			if parseErr == nil && wait <= digestRetryMaxInterval {
-				return nil, &backoff.RetryAfterError{Duration: max(wait, digestRetryInitialInterval)}
-			}
-			return nil, backoff.Permanent(daemonErr)
+			return nil, RateLimitRetryError(daemonErr)
 		}
 		if !registry.IsFallbackEligibleDaemonError(daemonErr) &&
 			(browse.IsUnauthorizedRegistryError(daemonErr) || !slices.ContainsFunc([]string{
-				"context deadline exceeded", "client.timeout exceeded", "i/o timeout", "tls handshake timeout",
+				"context deadline exceeded", "client.timeout exceeded", "i/o timeout", "tls handshake timeout", ": lookup ",
 			}, func(indicator string) bool {
 				return strings.Contains(strings.ToLower(daemonErr.Error()), indicator)
 			})) {
@@ -1033,12 +1029,7 @@ func (s *ContainerRegistryService) InspectImageDigest(
 			return nil, lastErr
 		}
 		return nil, backoff.Permanent(lastErr)
-	}, backoff.WithBackOff(&backoff.ExponentialBackOff{
-		InitialInterval:     digestRetryInitialInterval,
-		RandomizationFactor: 0.3,
-		Multiplier:          backoff.DefaultMultiplier,
-		MaxInterval:         digestRetryMaxInterval,
-	}), backoff.WithMaxTries(5))
+	}, backoff.WithBackOff(RateLimitBackOff()), backoff.WithMaxTries(5))
 
 	switch {
 	case retryErr == nil:
@@ -1557,7 +1548,7 @@ func (s *ContainerRegistryService) SyncRegistries(ctx context.Context, syncItems
 				existing.AWSAccessKeyID == item.AWSAccessKeyID && existing.AWSRegion == item.AWSRegion,
 			) &&
 			existing.URL == item.URL &&
-			mo.PointerToOption(existing.Description) == mo.PointerToOption(item.Description) &&
+			kit.PointerToOption(existing.Description) == kit.PointerToOption(item.Description) &&
 			existing.Insecure == item.Insecure &&
 			existing.Enabled == item.Enabled &&
 			slices.Equal(existing.RepositoryNames, repositoryNames) {
@@ -1636,10 +1627,55 @@ func normalizeRegistryServerAddress(registryURL string) string {
 	)
 }
 
+// RateLimitBackOff is the jittered exponential backoff used between rate-limited registry attempts.
+func RateLimitBackOff() *backoff.ExponentialBackOff {
+	return &backoff.ExponentialBackOff{
+		InitialInterval:     digestRetryInitialInterval,
+		RandomizationFactor: 0.3,
+		Multiplier:          backoff.DefaultMultiplier,
+		MaxInterval:         digestRetryMaxInterval,
+	}
+}
+
+// RateLimitRetryError honours the daemon's "retry-after:" hint for backoff.Retry: a tiny wait
+// uses the regular backoff, a wait up to the cap is honoured, and anything else is permanent.
+func RateLimitRetryError(err error) error {
+	_, retryAfter, _ := strings.Cut(strings.ToLower(err.Error()), "retry-after:")
+	retryAfter, _, _ = strings.Cut(retryAfter, ",")
+	wait, parseErr := time.ParseDuration(strings.TrimSpace(retryAfter))
+	if parseErr == nil && wait <= digestRetryInitialInterval {
+		return err
+	}
+	if parseErr == nil && wait <= digestRetryMaxInterval {
+		return backoff.RetryAfter(wait, err)
+	}
+	return backoff.Permanent(err)
+}
+
 func IsRateLimitErrorString(msg string) bool {
 	return slices.ContainsFunc([]string{"toomanyrequests", "rate limit", "too many requests", "status: 429", "status 429", "retry-after"}, func(indicator string) bool {
 		return strings.Contains(strings.ToLower(msg), indicator)
 	})
+}
+
+func (s *ContainerRegistryService) ListToolsImageVersions(ctx context.Context, host string) (types.ToolsImageVersions, error) {
+	image := volumes.ToolsImage{Registry: host}.Reference()
+	tags, err := s.ListImageTags(ctx, image, nil)
+	if err != nil {
+		return types.ToolsImageVersions{}, err
+	}
+	versions := slices.DeleteFunc(tags, func(tag string) bool { return !volumes.IsToolsVersion(tag) })
+	semver.Sort(versions)
+	slices.Reverse(versions)
+
+	var latest string
+	cfg, configErr := s.ImageConfig(ctx, image, ImageConfigOptions{})
+	if configErr != nil {
+		slog.WarnContext(ctx, "Failed to resolve latest tools image version", "image", image, "error", configErr)
+	} else {
+		latest = cfg.Config.Labels[OCIImageVersionLabel]
+	}
+	return types.ToolsImageVersions{Latest: latest, Versions: versions}, nil //exhaustruct:enforce
 }
 
 func (s *ContainerRegistryService) ListImageTags(ctx context.Context, imageRef string, externalCreds []types.ContainerRegistryCredential) (tagList []string, tagsErr error) {
@@ -1868,7 +1904,7 @@ func (s *ContainerRegistryService) ImageConfig(ctx context.Context, imageRef str
 	return cfg, nil
 }
 
-func ImagePlatform(ctx context.Context, dockerClient *mobyClient.Client, candidate updatertypes.TagCandidate) (ocispec.Platform, error) {
+func ImagePlatform(ctx context.Context, dockerClient *mobyClient.Client, candidate updater.TagCandidate) (ocispec.Platform, error) {
 	inspected, inspectErr := dockerClient.ImageInspect(ctx, cmp.Or(candidate.ImageID, candidate.CurrentRef))
 	if inspectErr == nil && inspected.Os != "" && inspected.Architecture != "" {
 		return ocispec.Platform{

@@ -5,17 +5,17 @@ import (
 	"log/slog"
 
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/event"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/types/v3"
 )
 
-func (s *Service) audit(ctx context.Context, kind event.EventType, binding Binding) {
+func (s *Service) audit(ctx context.Context, kind eventInternal.EventType, binding Binding) {
 	actor := types.SystemUser
 	if user, ok := handlerutil.CurrentUserFromContext(ctx); ok {
 		actor = *user
 	}
-	if err := s.events.LogResourceEvent(ctx, event.ResourceEvent{
+	if err := s.events.LogResourceEvent(ctx, eventInternal.ResourceEvent{
 		Type: kind, ResourceType: binding.OwnerKind, ResourceID: binding.OwnerID, ResourceName: binding.OwnerID,
 		UserID: actor.ID, Username: actor.Username, EnvironmentID: binding.EnvironmentID,
 		Metadata: database.JSON{"sourceId": binding.SourceID, "bindingId": binding.ID},

@@ -9,20 +9,20 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyNetwork "github.com/moby/moby/api/types/network"
-	"github.com/samber/mo"
 
 	kit "kit.getarcane.app"
-	dockertypes "kit.getarcane.app/docker/types"
+	"kit.getarcane.app/docker"
 
-	"getarcane.dev/arcane/v3/internal/activity"
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/container/children/stats"
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	"getarcane.dev/arcane/v3/internal/middleware"
-	activitylib "getarcane.dev/arcane/v3/pkg/activity"
+	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
@@ -34,7 +34,7 @@ type (
 	ContainerHandler struct {
 		containerService *ContainerService
 		dockerService    *dockerInternal.DockerClientService
-		activityService  *activity.ActivityService
+		activityService  *activityInternal.ActivityService
 		appCtx           context.Context
 	}
 
@@ -300,10 +300,10 @@ func (h *ContainerHandler) CreateContainer(ctx context.Context, input *CreateCon
 				Name:              mobyContainer.RestartPolicyMode(kit.Ternary(hostConfig.RestartPolicy != nil, kit.FromPtr(hostConfig.RestartPolicy).Name, input.Body.RestartPolicy)),
 				MaximumRetryCount: kit.FromPtr(hostConfig.RestartPolicy).MaximumRetryCount,
 			},
-			AutoRemove:      mo.PointerToOption(hostConfig.AutoRemove).OrElse(input.Body.AutoRemove),
+			AutoRemove:      kit.PointerToOption(hostConfig.AutoRemove).OrElse(input.Body.AutoRemove),
 			CapAdd:          kit.Ternary(len(hostConfig.CapAdd) > 0, hostConfig.CapAdd, nil),
 			CapDrop:         kit.Ternary(len(hostConfig.CapDrop) > 0, hostConfig.CapDrop, nil),
-			Privileged:      mo.PointerToOption(hostConfig.Privileged).OrElse(input.Body.Privileged),
+			Privileged:      kit.PointerToOption(hostConfig.Privileged).OrElse(input.Body.Privileged),
 			PublishAllPorts: kit.FromPtr(hostConfig.PublishAllPorts),
 			ReadonlyRootfs:  kit.FromPtr(hostConfig.ReadonlyRootfs),
 			Memory:          kit.Ternary(input.Body.Memory > 0, input.Body.Memory, max(hostConfig.Memory, 0)),
@@ -519,10 +519,10 @@ func (h *ContainerHandler) runContainerAction(ctx context.Context, input *Contai
 		return nil, err
 	}
 
-	runtimeCtx := activitylib.ActivityRuntimeContext(ctx, h.appCtx)
+	runtimeCtx := activity.ActivityRuntimeContext(ctx, h.appCtx)
 	containerName := h.containerActivityName(runtimeCtx, input.ContainerID)
 	runtimeCtx = context.WithValue(runtimeCtx, containerNameContextKey{}, containerName)
-	activityID, runtimeCtx := activitylib.StartHandlerActivity(runtimeCtx, h.activityService, activitylib.HandlerOptions{
+	activityID, runtimeCtx := activity.StartHandlerActivity(runtimeCtx, h.activityService, activity.HandlerOptions{
 		EnvironmentID: input.EnvironmentID,
 		Type:          cfg.ActivityType,
 		ResourceType:  "container",
@@ -536,11 +536,11 @@ func (h *ContainerHandler) runContainerAction(ctx context.Context, input *Contai
 		},
 	})
 	if actionErr := cfg.Action(runtimeCtx, input.ContainerID, *user); actionErr != nil {
-		activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, cfg.CompleteMessage, actionErr)
+		activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, cfg.CompleteMessage, actionErr)
 		apiErr := common.ToAPIError(common.ClassifyDockerError(actionErr))
 		return nil, huma.NewError(apiErr.HTTPStatus(), "Failed to "+cfg.Verb+" container: "+apiErr.Message)
 	}
-	activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, cfg.CompleteMessage, nil)
+	activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, cfg.CompleteMessage, nil)
 
 	return handlerutil.MessageOutput(cfg.SuccessMessage, activityID), nil
 }
@@ -595,8 +595,8 @@ func (h *ContainerHandler) RedeployContainer(ctx context.Context, input *GetCont
 		return nil, err
 	}
 
-	runtimeCtx := activitylib.ActivityRuntimeContext(ctx, h.appCtx)
-	activityID, runtimeCtx := activitylib.StartHandlerActivity(runtimeCtx, h.activityService, activitylib.HandlerOptions{
+	runtimeCtx := activity.ActivityRuntimeContext(ctx, h.appCtx)
+	activityID, runtimeCtx := activity.StartHandlerActivity(runtimeCtx, h.activityService, activity.HandlerOptions{
 		EnvironmentID: input.EnvironmentID,
 		Type:          types.ActivityTypeContainerRedeploy,
 		ResourceType:  "container",
@@ -613,29 +613,29 @@ func (h *ContainerHandler) RedeployContainer(ctx context.Context, input *GetCont
 		},
 		Queue: true,
 	})
-	activitylib.AwaitHandlerActivitySlot(runtimeCtx, h.activityService, activityID, input.EnvironmentID)
-	activityWriter := activitylib.NewWriter(runtimeCtx, activitylib.WriterOptions{
+	activity.AwaitHandlerActivitySlot(runtimeCtx, h.activityService, activityID, input.EnvironmentID)
+	activityWriter := activity.NewWriter(runtimeCtx, activity.WriterOptions{
 		Service:     h.activityService,
 		ActivityID:  activityID,
 		Output:      io.Discard,
 		DefaultStep: "Redeploying container",
 	})
-	redeployCtx := context.WithValue(runtimeCtx, dockertypes.ProgressWriterKey{}, activityWriter)
+	redeployCtx := context.WithValue(runtimeCtx, docker.ProgressWriterKey{}, activityWriter)
 	newContainerID, err := h.containerService.RedeployContainer(redeployCtx, input.ContainerID, *user)
 	if err != nil {
-		activitylib.FlushWriter(activityWriter)
-		activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container redeploy failed", err)
+		activity.FlushWriter(activityWriter)
+		activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container redeploy failed", err)
 		apiErr := common.ToAPIError(common.ClassifyDockerError(err))
 		return nil, huma.NewError(apiErr.HTTPStatus(), "Failed to redeploy container: "+apiErr.Message)
 	}
-	activitylib.FlushWriter(activityWriter)
-	activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container redeployed", nil)
+	activity.FlushWriter(activityWriter)
+	activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container redeployed", nil)
 
 	return h.recreatedContainerOutput(runtimeCtx, newContainerID, activityID), nil
 }
 
 func (h *ContainerHandler) recreatedContainerOutput(ctx context.Context, containerID, activityID string) *handlerutil.Out[types.ContainerDetails] {
-	trimmedActivityID := mo.EmptyableToOption(strings.TrimSpace(activityID)).ToPointer()
+	trimmedActivityID := kit.NonZeroPtr(strings.TrimSpace(activityID))
 	details, inspectErr := h.containerService.GetContainerDetails(ctx, containerID)
 	if inspectErr != nil {
 		// Container was recreated successfully, but we couldn't fetch full details.
@@ -673,6 +673,7 @@ func (h *ContainerHandler) recreatedContainerOutput(ctx context.Context, contain
 				RedeployDisabled:  details.RedeployDisabled,
 				AutoUpdateEnabled: details.AutoUpdateEnabled,
 				AutoUpdateInclude: details.AutoUpdateInclude,
+				SecretEnvKeys:     details.SecretEnvKeys,
 				UpdateInfo:        details.UpdateInfo,
 				Hardened:          details.Hardened,
 				ActivityID:        trimmedActivityID,
@@ -708,8 +709,8 @@ func (h *ContainerHandler) EditContainer(ctx context.Context, input *EditContain
 		return nil, err
 	}
 
-	runtimeCtx := activitylib.ActivityRuntimeContext(ctx, h.appCtx)
-	activityID, runtimeCtx := activitylib.StartHandlerActivity(runtimeCtx, h.activityService, activitylib.HandlerOptions{
+	runtimeCtx := activity.ActivityRuntimeContext(ctx, h.appCtx)
+	activityID, runtimeCtx := activity.StartHandlerActivity(runtimeCtx, h.activityService, activity.HandlerOptions{
 		EnvironmentID: input.EnvironmentID,
 		Type:          types.ActivityTypeContainerEdit,
 		ResourceType:  "container",
@@ -726,22 +727,22 @@ func (h *ContainerHandler) EditContainer(ctx context.Context, input *EditContain
 		},
 		Queue: true,
 	})
-	activitylib.AwaitHandlerActivitySlot(runtimeCtx, h.activityService, activityID, input.EnvironmentID)
-	activityWriter := activitylib.NewWriter(runtimeCtx, activitylib.WriterOptions{
+	activity.AwaitHandlerActivitySlot(runtimeCtx, h.activityService, activityID, input.EnvironmentID)
+	activityWriter := activity.NewWriter(runtimeCtx, activity.WriterOptions{
 		Service:     h.activityService,
 		ActivityID:  activityID,
 		Output:      io.Discard,
 		DefaultStep: "Editing container",
 	})
-	editCtx := context.WithValue(runtimeCtx, dockertypes.ProgressWriterKey{}, activityWriter)
+	editCtx := context.WithValue(runtimeCtx, docker.ProgressWriterKey{}, activityWriter)
 	newContainerID, err := h.containerService.EditContainer(editCtx, input.ContainerID, input.Body, *user)
 	if err != nil {
-		activitylib.FlushWriter(activityWriter)
-		activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container edit failed", err)
+		activity.FlushWriter(activityWriter)
+		activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container edit failed", err)
 		return nil, handlerutil.APIError(common.ClassifyDockerError(err))
 	}
-	activitylib.FlushWriter(activityWriter)
-	activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container edited", nil)
+	activity.FlushWriter(activityWriter)
+	activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container edited", nil)
 
 	return h.recreatedContainerOutput(runtimeCtx, newContainerID, activityID), nil
 }
@@ -755,8 +756,8 @@ func (h *ContainerHandler) DeleteContainer(ctx context.Context, input *DeleteCon
 		return nil, err
 	}
 
-	runtimeCtx := activitylib.ActivityRuntimeContext(ctx, h.appCtx)
-	activityID, runtimeCtx := activitylib.StartHandlerActivity(runtimeCtx, h.activityService, activitylib.HandlerOptions{
+	runtimeCtx := activity.ActivityRuntimeContext(ctx, h.appCtx)
+	activityID, runtimeCtx := activity.StartHandlerActivity(runtimeCtx, h.activityService, activity.HandlerOptions{
 		EnvironmentID: input.EnvironmentID,
 		Type:          types.ActivityTypeContainerDelete,
 		ResourceType:  "container",
@@ -778,11 +779,11 @@ func (h *ContainerHandler) DeleteContainer(ctx context.Context, input *DeleteCon
 		Force:         input.Force,
 		RemoveVolumes: input.RemoveVolumes,
 	}, *user); deleteContainerErr != nil {
-		activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container deleted", deleteContainerErr)
+		activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container deleted", deleteContainerErr)
 		apiErr := common.ToAPIError(common.ClassifyDockerError(deleteContainerErr))
 		return nil, huma.NewError(apiErr.HTTPStatus(), "Failed to delete container: "+apiErr.Message)
 	}
-	activitylib.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container deleted", nil)
+	activity.CompleteHandlerActivity(runtimeCtx, h.activityService, activityID, "Container deleted", nil)
 
 	return handlerutil.MessageOutput("Container deleted successfully", activityID), nil
 }

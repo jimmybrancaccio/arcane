@@ -14,21 +14,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
+	"gorm.io/gorm"
+
 	mobyContainer "github.com/moby/moby/api/types/container"
 	mobyEvents "github.com/moby/moby/api/types/events"
 	mobyImage "github.com/moby/moby/api/types/image"
 	mobyClient "github.com/moby/moby/client"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 
 	"kit.getarcane.app/concurrency"
 	"kit.getarcane.app/docker/streams/bus"
 
+	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/types/v3"
 )
 
@@ -67,6 +69,43 @@ func TestDockerClientService_GetClientPinsEffectiveAPIVersion(t *testing.T) {
 			assert.NotEqual(t, mobyClient.MaxAPIVersion, cli.ClientVersion())
 		})
 	}
+}
+
+func TestQNAPDashboardSkipsExpensiveRequests(t *testing.T) {
+	var statsCalls atomic.Int32
+	server := newDockerPingTestServerWithHandler(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case "/_ping":
+			w.Header().Set("Api-Version", "1.46")
+			w.Header().Set("Server", "Docker/27.1.2-qnap16 (linux)")
+		case "/v1.46/containers/web/stats?one-shot=true&stream=false":
+			statsCalls.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		case "/v1.46/containers/json?all=1":
+			_, _ = w.Write([]byte(`[{"Id":"web"}]`))
+		default:
+			t.Errorf("unexpected Docker request: %s", r.URL)
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	})
+	svc := newDockerClientServiceForTest(t, server.URL)
+	defer svc.Close()
+	items, err := svc.ListContainers(t.Context(), true)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	_, err = svc.GetDiskUsage(t.Context())
+	require.ErrorIs(t, err, common.ErrDockerDiskUsageDisabled)
+	_, err = svc.ContainerStats(t.Context(), items[0].ID, mobyClient.ContainerStatsOptions{})
+	require.ErrorIs(t, err, common.ErrContainerStatsDisabled)
+	require.Zero(t, statsCalls.Load())
+
+	require.NoError(t, svc.settingsService.UpdateSettings(t.Context(), types.SettingsUpdate{types.FeatureContainerStatsSettingKey: "true"}))
+	response, err := svc.ContainerStats(t.Context(), items[0].ID, mobyClient.ContainerStatsOptions{})
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, int32(1), statsCalls.Load())
+	_, err = svc.DiskUsage(t.Context(), mobyClient.DiskUsageOptions{Volumes: true})
+	require.ErrorIs(t, err, common.ErrDockerDiskUsageDisabled)
 }
 
 func TestDockerClientService_GetClientReturnsCachedClientUntilRefresh(t *testing.T) {
@@ -724,13 +763,13 @@ func newDockerClientServiceForTest(t *testing.T, host string) *DockerClientServi
 	t.Helper()
 	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, gdb.AutoMigrate(&settings.SettingVariable{}))
+	require.NoError(t, gdb.AutoMigrate(&settingsInternal.SettingVariable{}))
 	db := &database.DB{DB: gdb}
-	settingsService, err := settings.NewSettingsService(settings.SettingsServiceParams{
+	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
 		DB:     db,
 		Config: &config.Config{},
-		Env:    settings.Env{},
+		Env:    settingsInternal.Env{},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context()))) })

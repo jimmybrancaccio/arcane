@@ -294,15 +294,18 @@
 		isAddLabelDialogOpen = true;
 	}
 
-	async function addLabel(key: string, value: string) {
-		const node = nodeToLabel;
-		if (!node) return;
-		const labels = { ...node.labels, [key]: value };
-		await mutateNode(
+	function updateLabels(node: NodeRow, labels: Record<string, string>) {
+		return mutateNode(
 			() => swarmService.updateNode(node.id, { labels }, node.environmentId),
 			m.common_update_success({ resource: m.swarm_node() }),
 			m.swarm_node_update_failed({ name: node.hostname })
 		);
+	}
+
+	async function addLabel(key: string, value: string) {
+		const node = nodeToLabel;
+		if (!node) return;
+		await updateLabels(node, { ...node.labels, [key]: value });
 	}
 
 	function removeLabel(node: NodeRow, key: string) {
@@ -315,11 +318,7 @@
 				action: async () => {
 					const labels = { ...node.labels };
 					delete labels[key];
-					await mutateNode(
-						() => swarmService.updateNode(node.id, { labels }, node.environmentId),
-						m.common_update_success({ resource: m.swarm_node() }),
-						m.swarm_node_update_failed({ name: node.hostname })
-					);
+					await updateLabels(node, labels);
 				}
 			}
 		});
@@ -367,25 +366,25 @@
 {/snippet}
 
 {#snippet AgentCell({ value }: { value: unknown })}
-	<Badge variant={getSwarmNodeAgentVariant(String(value ?? 'none') as SwarmNode['agent']['state'])} minWidth="20"
-		>{getSwarmNodeAgentLabel(String(value ?? 'none') as SwarmNode['agent']['state'])}</Badge
-	>
+	<Badge variant={getSwarmNodeAgentVariant(String(value ?? 'none') as SwarmNode['agent']['state'])} minWidth="20">
+		{getSwarmNodeAgentLabel(String(value ?? 'none') as SwarmNode['agent']['state'])}
+	</Badge>
 {/snippet}
 
 {#snippet LabelsCell({ item }: { item: NodeRow })}
 	<div class="flex flex-wrap items-center gap-1.5">
 		{#each Object.entries(item.systemLabels ?? {}) as [key, value] (key)}
 			<div class="group relative overflow-hidden rounded-lg">
-				<Badge variant="gray" class="max-w-50"
-					><span class="block min-w-0 truncate">{`${key}${value ? `=${value}` : ''}`}</span></Badge
-				>
+				<Badge variant="gray" class="max-w-50">
+					<span class="block min-w-0 truncate">{`${key}${value ? `=${value}` : ''}`}</span>
+				</Badge>
 			</div>
 		{/each}
 		{#each Object.entries(item.labels ?? {}) as [key, value] (key)}
 			<div class="group relative overflow-hidden rounded-lg">
-				<Badge variant="blue" class="max-w-50"
-					><span class="block min-w-0 truncate">{`${key}${value ? `=${value}` : ''}`}</span></Badge
-				>
+				<Badge variant="blue" class="max-w-50">
+					<span class="block min-w-0 truncate">{`${key}${value ? `=${value}` : ''}`}</span>
+				</Badge>
 				{#if canUpdateNode(item)}
 					<button
 						type="button"

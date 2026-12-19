@@ -14,23 +14,25 @@ import (
 	"strings"
 	"time"
 
+	composeTypes "github.com/compose-spec/compose-go/v2/types"
 	"github.com/containerd/errdefs"
+
 	mobySwarm "github.com/moby/moby/api/types/swarm"
 	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 	kitfs "kit.getarcane.app/fs"
 
 	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/handlerutil"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/pagination"
+	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/arcane/v3/pkg/projects"
-	libswarm "getarcane.dev/arcane/v3/pkg/swarm"
+	"getarcane.dev/arcane/v3/pkg/swarm"
 	"getarcane.dev/types/v3"
 )
 
@@ -43,7 +45,7 @@ type (
 		paginateServices func(ctx context.Context, services []mobySwarm.Service, params pagination.QueryParams) ([]types.SwarmServiceSummary, pagination.Response, error)
 		forceUpdate      func(ctx context.Context, serviceID string) (*types.SwarmServiceUpdateResponse, error)
 		registryAuth     func(ctx context.Context, imageRef string) (string, error)
-		settingsService  *settings.SettingsService
+		settingsService  *settingsInternal.SettingsService
 	}
 
 	ServiceParams struct {
@@ -54,7 +56,7 @@ type (
 		PaginateServices func(ctx context.Context, services []mobySwarm.Service, params pagination.QueryParams) ([]types.SwarmServiceSummary, pagination.Response, error)
 		ForceUpdate      func(ctx context.Context, serviceID string) (*types.SwarmServiceUpdateResponse, error)
 		RegistryAuth     func(ctx context.Context, imageRef string) (string, error)
-		SettingsService  *settings.SettingsService
+		SettingsService  *settingsInternal.SettingsService
 	}
 
 	StackSourceUpdate struct {
@@ -217,8 +219,11 @@ func (s *Service) Aggregate(ctx context.Context, params pagination.QueryParams) 
 	}, nil
 }
 
-func (s *Service) DeployStack(ctx context.Context, environmentID string, req types.SwarmStackDeployRequest) (*types.SwarmStackDeployResponse, error) {
+func (s *Service) DeployStack(ctx context.Context, environmentID string, req types.SwarmStackDeployRequest) (*composeTypes.Project, error) {
 	if err := s.ensureManager(ctx); err != nil {
+		return nil, err
+	}
+	if err := projects.RequireRuntimeGlobalEnv(); err != nil {
 		return nil, err
 	}
 
@@ -271,7 +276,7 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 	if secretErr != nil {
 		return nil, secretErr
 	}
-	if deployStackErr := libswarm.DeployStack(ctx, dockerClient, libswarm.StackDeployOptions{
+	model, deployStackErr := swarm.DeployStack(ctx, dockerClient, swarm.StackDeployOptions{
 		EnvOverride: resolved.Environment,
 		PrepareService: func(ctx context.Context, spec mobySwarm.ServiceSpec) (mobySwarm.ServiceSpec, error) {
 			return s.secrets.Prepare(ctx, spec, resolved)
@@ -287,14 +292,15 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		WorkingDir:           workingDir,
 		PathMapper:           pm,
 		ProjectsDirectory:    s.projectsDirectory(ctx),
-	}); deployStackErr != nil {
+	})
+	if deployStackErr != nil {
 		return nil, classifySwarmStackError(deployStackErr)
 	}
 
 	if recordErr := s.secrets.Record(ctx, owner, resolved); recordErr != nil {
 		return nil, recordErr
 	}
-	return &types.SwarmStackDeployResponse{Name: stackName}, nil
+	return model, nil
 }
 
 func (s *Service) GetStack(ctx context.Context, environmentID, stackName string) (*types.SwarmStackInspect, error) {
@@ -377,8 +383,8 @@ func (s *Service) GetStackSource(ctx context.Context, environmentID, stackName s
 	_, err = acfs.Root{Path: stackSourceDir}.Walk(
 		ctx,
 		"/",
-		acfstypes.WalkOptions{},
-		func(entry acfstypes.Entry) error {
+		acfs.WalkOptions{},
+		func(entry acfs.Entry) error {
 			if entry.IsDirectory || entry.IsSymlink {
 				return nil
 			}
@@ -421,7 +427,7 @@ func readStackEnvContent(ctx context.Context, stackSourceDir string) (string, er
 
 // projectsDirectory holds the global variables a stack loads, as projects do.
 func (s *Service) projectsDirectory(ctx context.Context) string {
-	dir, err := projects.GetProjectsDirectory(ctx, s.settingsService.GetStringSetting(ctx, "projectsDirectory"))
+	dir, err := paths.GetProjectsDirectory(ctx, s.settingsService.GetStringSetting(ctx, "projectsDirectory"))
 	if err != nil {
 		slog.WarnContext(ctx, "failed to locate global variables for swarm stack", "error", err)
 		return ""
@@ -541,7 +547,7 @@ func (s *Service) getPersistedStackSourceSummary(ctx context.Context, environmen
 }
 
 func (s *Service) buildPersistedStackSourceSummary(ctx context.Context, stackSourceDir, stackName string) (*types.SwarmStackSummary, error) {
-	composeEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackComposeFilename, acfstypes.StatOptions{FollowFinal: true})
+	composeEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackComposeFilename, acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, errdefs.ErrNotFound
@@ -552,7 +558,7 @@ func (s *Service) buildPersistedStackSourceSummary(ctx context.Context, stackSou
 	createdAt := composeEntry.ModTime
 	updatedAt := composeEntry.ModTime
 
-	envEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackEnvFilename, acfstypes.StatOptions{FollowFinal: true})
+	envEntry, err := acfs.Root{Path: stackSourceDir}.Stat(ctx, "/"+swarmStackEnvFilename, acfs.StatOptions{FollowFinal: true})
 	if err == nil {
 		if envEntry.ModTime.Before(createdAt) {
 			createdAt = envEntry.ModTime
@@ -689,7 +695,7 @@ func (s *Service) removeStackRuntime(ctx context.Context, environmentID, stackNa
 		return fmt.Errorf("failed to connect to Docker: %w", err)
 	}
 
-	if removeStackResourcesErr := libswarm.RemoveStackResources(ctx, dockerClient, stackName); removeStackResourcesErr != nil {
+	if removeStackResourcesErr := swarm.RemoveStackResources(ctx, dockerClient, stackName); removeStackResourcesErr != nil {
 		return classifySwarmStackError(removeStackResourcesErr)
 	}
 	return nil
@@ -776,7 +782,7 @@ func (s *Service) RenderStackConfig(ctx context.Context, environmentID string, r
 		dockerClient,
 	)
 
-	result, err := libswarm.RenderStackConfig(ctx, libswarm.StackRenderOptions{
+	result, err := swarm.RenderStackConfig(ctx, swarm.StackRenderOptions{
 		Name:              req.Name,
 		ComposeContent:    req.ComposeContent,
 		OverrideContent:   req.OverrideContent,
@@ -798,6 +804,15 @@ func (s *Service) RenderStackConfig(ctx context.Context, environmentID string, r
 		Configs:         result.Configs,
 		Secrets:         result.Secrets,
 	}, nil
+}
+
+func (s *Service) StackState(ctx context.Context, environmentID, stackName string) (string, []mobySwarm.Service, error) {
+	_, dir, err := s.resolveSwarmStackSourceDir(ctx, environmentID, stackName)
+	if err != nil {
+		return "", nil, err
+	}
+	services, err := s.listStackServicesRaw(ctx, stackName)
+	return dir, services, err
 }
 
 func (s *Service) listStackServicesRaw(ctx context.Context, stackName string) ([]mobySwarm.Service, error) {
@@ -922,8 +937,8 @@ func (s *Service) upsertStackSource(ctx context.Context, environmentID, stackNam
 	if _, walkErr := (acfs.Root{Path: stackSourceDir}).Walk(
 		ctx,
 		"/",
-		acfstypes.WalkOptions{},
-		func(entry acfstypes.Entry) error {
+		acfs.WalkOptions{},
+		func(entry acfs.Entry) error {
 			if entry.IsDirectory || entry.IsSymlink {
 				return nil
 			}
@@ -997,7 +1012,7 @@ func (s *Service) resolveSwarmStackSourceDir(ctx context.Context, environmentID,
 	}
 
 	stackSourceDir := filepath.Clean(filepath.Join(environmentDir, normalizedStackName))
-	if !projects.IsSafeSubdirectory(rootDir, stackSourceDir) {
+	if !paths.IsSafeSubdirectory(rootDir, stackSourceDir) {
 		return "", "", errors.New("swarm stack source path escapes storage root")
 	}
 
@@ -1010,10 +1025,10 @@ func (s *Service) resolveSwarmStackSourceEnvironmentDir(ctx context.Context, env
 		normalizedEnvironmentID = "0"
 	}
 
-	rootDir := projects.ResolveConfiguredContainerDirectory(ctx, s.settingsService.GetStringSetting(ctx, "swarmStackSourcesDirectory"), defaultSwarmStackSourceRootDir)
+	rootDir := paths.ResolveConfiguredContainerDirectory(ctx, s.settingsService.GetStringSetting(ctx, "swarmStackSourcesDirectory"), defaultSwarmStackSourceRootDir)
 
 	environmentDir := filepath.Clean(filepath.Join(rootDir, normalizedEnvironmentID))
-	if !projects.IsSafeSubdirectory(rootDir, environmentDir) {
+	if !paths.IsSafeSubdirectory(rootDir, environmentDir) {
 		return "", "", errors.New("swarm stack source environment path escapes storage root")
 	}
 
@@ -1021,7 +1036,7 @@ func (s *Service) resolveSwarmStackSourceEnvironmentDir(ctx context.Context, env
 }
 
 func classifySwarmStackError(err error) error {
-	if errors.Is(err, libswarm.ErrInvalidStack) {
+	if errors.Is(err, swarm.ErrInvalidStack) {
 		return common.Classify(common.ErrBadRequest, err)
 	}
 	return err

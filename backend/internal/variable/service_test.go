@@ -12,19 +12,23 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/libtnb/sqlite"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
 	"kit.getarcane.app/fs"
 	"kit.getarcane.app/sys/crypto"
 
+	activityInternal "getarcane.dev/arcane/v3/internal/activity"
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/environment"
-	"getarcane.dev/arcane/v3/internal/kv"
-	"getarcane.dev/arcane/v3/internal/settings"
+	environmentInternal "getarcane.dev/arcane/v3/internal/environment"
+	kvInternal "getarcane.dev/arcane/v3/internal/kv"
+	"getarcane.dev/arcane/v3/internal/scheduler/flow/flowtest"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/internal/variable/children/provider"
+	"getarcane.dev/arcane/v3/pkg/activity"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/types/v3"
@@ -43,13 +47,13 @@ type (
 	}
 )
 
-func newSettingsServiceForVariableTest(t testing.TB, ctx context.Context, db *database.DB) (*settings.SettingsService, error) {
+func newSettingsServiceForVariableTest(t testing.TB, ctx context.Context, db *database.DB) (*settingsInternal.SettingsService, error) {
 	t.Helper()
-	svc, err := settings.NewSettingsService(settings.SettingsServiceParams{
+	svc, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    ctx,
 		DB:     db,
 		Config: &config.Config{},
-		Env:    settings.Env{},
+		Env:    settingsInternal.Env{},
 	})
 	if err == nil {
 		t.Cleanup(func() { require.NoError(t, svc.Stop(context.WithoutCancel(t.Context()))) })
@@ -57,7 +61,7 @@ func newSettingsServiceForVariableTest(t testing.TB, ctx context.Context, db *da
 	return svc, err
 }
 
-func setupVariableServiceTest(t *testing.T, environments environment.RemoteProxy) (*VariableService, *database.DB, string) {
+func setupVariableServiceTest(t *testing.T, environments environmentInternal.RemoteProxy) (*VariableService, *database.DB, string) {
 	t.Helper()
 
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
@@ -65,9 +69,10 @@ func setupVariableServiceTest(t *testing.T, environments environment.RemoteProxy
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(
 		&GlobalVariable{},
-		&environment.Environment{},
-		&kv.KVEntry{},
-		&settings.SettingVariable{},
+		&provider.Provider{},
+		&environmentInternal.Environment{},
+		&kvInternal.KVEntry{},
+		&settingsInternal.SettingVariable{},
 	))
 
 	sqlDB, err := db.DB()
@@ -91,14 +96,14 @@ func setupVariableServiceTest(t *testing.T, environments environment.RemoteProxy
 		Environments:    environments,
 		Tunnels:         agent.NewTunnelRegistry(),
 		SettingsService: settingsSvc,
-		KVService:       kv.NewKVService(dbWrap),
+		KVService:       kvInternal.NewKVService(dbWrap),
 	})
 	return service, dbWrap, projectsDir
 }
 
 func createVariableTestEnvironment(t *testing.T, db *database.DB, id string) {
 	t.Helper()
-	require.NoError(t, db.Create(&environment.Environment{
+	require.NoError(t, db.Create(&environmentInternal.Environment{
 		ID:      id,
 		Name:    "env-" + id,
 		ApiUrl:  "http://env-" + id,
@@ -209,11 +214,11 @@ func TestResolveEffectiveVariables_EnvScopedOverridesAllEnv(t *testing.T) {
 
 	forA, err := service.resolveEffectiveVariables(ctx, "env-a")
 	require.NoError(t, err)
-	require.Equal(t, []types.EnvVariable{{Key: "REGION", Value: "eu-west", NoInject: true}}, forA)
+	require.Equal(t, []types.EnvVariable{{Key: "REGION", Value: "eu-west", NoInject: true}}, forA.Variables)
 
 	forB, err := service.resolveEffectiveVariables(ctx, "env-b")
 	require.NoError(t, err)
-	require.Equal(t, []types.EnvVariable{{Key: "REGION", Value: "default", NoInject: true}}, forB)
+	require.Equal(t, []types.EnvVariable{{Key: "REGION", Value: "default", NoInject: true}}, forB.Variables)
 }
 
 func TestResolveEffectiveVariables_MarksInterpolationOnlyVariables(t *testing.T) {
@@ -244,14 +249,14 @@ func TestResolveEffectiveVariables_MarksInterpolationOnlyVariables(t *testing.T)
 	require.Equal(t, []types.EnvVariable{
 		{Key: "TZ", Value: "Europe/Paris", NoInject: true},
 		{Key: "DB_PASSWORD", Value: "hunter2", NoInject: true},
-	}, forA)
+	}, forA.Variables)
 
 	forB, err := service.resolveEffectiveVariables(ctx, "env-b")
 	require.NoError(t, err)
 	require.Equal(t, []types.EnvVariable{
 		{Key: "TZ", Value: "UTC"},
 		{Key: "DB_PASSWORD", Value: "hunter2", NoInject: true},
-	}, forB)
+	}, forB.Variables)
 }
 
 func TestUpdateVariable_InjectIntoContainersKeptUnlessSubmitted(t *testing.T) {
@@ -302,7 +307,7 @@ func TestReadLocalEnvFile_ReportsNoInjectMarks(t *testing.T) {
 		{Key: "TZ", Value: "UTC"},
 	}
 
-	require.NoError(t, service.WriteLocalEnvFile(ctx, vars))
+	require.NoError(t, service.WriteLocalEnvFile(ctx, types.EnvSummary{Variables: vars}))
 
 	read, err := service.ReadLocalEnvFile(ctx)
 	require.NoError(t, err)
@@ -312,9 +317,9 @@ func TestReadLocalEnvFile_ReportsNoInjectMarks(t *testing.T) {
 func TestWriteLocalEnvFile_RejectsNewlineInjectionKey(t *testing.T) {
 	service, _, projectsDir := setupVariableServiceTest(t, &variableTestRemoteProxy{})
 
-	err := service.WriteLocalEnvFile(t.Context(), []types.EnvVariable{
+	err := service.WriteLocalEnvFile(t.Context(), types.EnvSummary{Variables: []types.EnvVariable{
 		{Key: "BENIGN\nINJECTED", Value: "x"},
-	})
+	}})
 	require.ErrorIs(t, err, common.ErrInvalidEnvKey, "expected InvalidEnvKeyError, got %v", err)
 
 	_, statErr := os.Stat(filepath.Join(projectsDir, ".env.global"))
@@ -329,13 +334,13 @@ func TestWriteLocalEnvFile_PreservesExistingFileMode(t *testing.T) {
 	ctx := t.Context()
 	envPath := filepath.Join(projectsDir, ".env.global")
 
-	require.NoError(t, service.WriteLocalEnvFile(ctx, []types.EnvVariable{{Key: "A", Value: "1"}}))
+	require.NoError(t, service.WriteLocalEnvFile(ctx, types.EnvSummary{Variables: []types.EnvVariable{{Key: "A", Value: "1"}}}))
 	info, err := os.Stat(envPath)
 	require.NoError(t, err)
 	require.Equal(t, fs.FilePerm, info.Mode().Perm(), "new file must use the configured default mode")
 
 	require.NoError(t, os.Chmod(envPath, 0o600))
-	require.NoError(t, service.WriteLocalEnvFile(ctx, []types.EnvVariable{{Key: "A", Value: "2"}}))
+	require.NoError(t, service.WriteLocalEnvFile(ctx, types.EnvSummary{Variables: []types.EnvVariable{{Key: "A", Value: "2"}}}))
 	info, err = os.Stat(envPath)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "rewrite must keep the existing mode")
@@ -400,11 +405,11 @@ func TestSyncEnvironment_AgentPayloadOmitsNoInjectWhenAllInjected(t *testing.T) 
 	})
 	ctx := t.Context()
 	token := "agent-token"
-	require.NoError(t, db.Create(&environment.Environment{
+	require.NoError(t, db.Create(&environmentInternal.Environment{
 		ID:          "env-agent",
 		Name:        "Agent",
 		ApiUrl:      "agent://env-agent",
-		Status:      string(environment.EnvironmentStatusOnline),
+		Status:      string(environmentInternal.EnvironmentStatusOnline),
 		Enabled:     true,
 		AccessToken: &token,
 	}).Error)
@@ -455,11 +460,11 @@ func TestSyncEnvironment_AgentMaterializesSecretsThroughAgentRoute(t *testing.T)
 			return json.Unmarshal([]byte(`{"success":true,"data":{"message":"updated"}}`), response)
 		},
 	})
-	require.NoError(t, db.Create(&environment.Environment{
+	require.NoError(t, db.Create(&environmentInternal.Environment{
 		ID:          "env-agent",
 		Name:        "Agent",
 		ApiUrl:      "agent://env-agent",
-		Status:      string(environment.EnvironmentStatusOnline),
+		Status:      string(environmentInternal.EnvironmentStatusOnline),
 		Enabled:     true,
 		AccessToken: &token,
 	}).Error)
@@ -509,4 +514,17 @@ func (p *variableTestRemoteProxy) ProxyJSONRequest(ctx context.Context, envID, m
 
 func (*variableTestRemoteProxy) ListEnabledRemoteEnvironmentIDs(context.Context) ([]string, error) {
 	return nil, nil
+}
+
+func TestRefreshWorkflowDefinition(t *testing.T) {
+	svc, db, _ := setupVariableServiceTest(t, &variableTestRemoteProxy{})
+	require.NoError(t, db.AutoMigrate(&activityInternal.Activity{}, &activityInternal.ActivityMessage{}))
+	harness := flowtest.New(t, activityInternal.NewActivityService(db, nil))
+	require.NoError(t, svc.RegisterWorkflows(harness.Engine))
+	harness.Start(t)
+	flowtest.AssertDefinitions(t, harness)
+
+	outcome, err := harness.Engine.Run(t.Context(), svc.RefreshWorkflow(), nil, activity.StartRequest{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, types.RunStatusSucceeded, outcome.Status)
 }

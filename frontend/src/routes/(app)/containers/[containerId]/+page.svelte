@@ -15,6 +15,7 @@
 	import EnvironmentDestinationSelect from '#lib/components/form/environment-destination-select.svelte';
 	import IconImage from '#lib/components/icon-image.svelte';
 	import { LabelsList } from '#lib/components/labels/index.js';
+	import MetricsHistoryPanel from '#lib/components/metrics/metrics-history-panel.svelte';
 	import ResourceNotFound from '#lib/components/resource-not-found.svelte';
 	import SecretBindings from '#lib/components/secret-bindings.svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
@@ -296,7 +297,7 @@
 		});
 	}
 	const showStats = $derived(!!container?.state?.running);
-	const showShell = $derived(!!container?.state?.running && canExecShell);
+	const showShell = $derived(containerStatus === 'running' && canExecShell);
 	const hasHealthcheck = $derived(
 		!!(container?.config?.healthcheck?.test && container.config.healthcheck.test.length > 0) || !!container?.state?.health
 	);
@@ -401,7 +402,7 @@
 		ready: () => !projectPending,
 		tabs: () => [
 			{ value: 'overview', label: m.common_overview(), icon: ContainersIcon },
-			{ value: 'stats', label: m.containers_nav_metrics(), icon: StatsIcon, visible: showStats },
+			{ value: 'stats', label: m.containers_nav_metrics(), icon: StatsIcon },
 			{ value: 'processes', label: m.containers_processes_title(), icon: LayoutListIcon },
 			{ value: 'logs', label: m.common_logs(), icon: FileTextIcon, visible: canViewLogs },
 			{ value: 'shell', label: m.common_shell(), icon: TerminalIcon, visible: showShell },
@@ -573,9 +574,9 @@
 			</h1>
 		</div>
 		{#if container?.state}
-			<Badge variant={getStateBadgeVariant(container.state.status)} minWidth="20"
-				>{getContainerStatusLabel(container.state.status)}</Badge
-			>
+			<Badge variant={getStateBadgeVariant(container.state.status)} minWidth="20">
+				{getContainerStatusLabel(container.state.status)}
+			</Badge>
 		{/if}
 		{#if blockedTitle}
 			<Badge variant="amber" minWidth="20" title={blockedTitle}>{m.blocked()}</Badge>
@@ -638,23 +639,27 @@
 		<SecretBindings environmentId={currentEnvId} owner={{ kind: 'container', id: container.name.replace(/^\//, '') }} />
 	</Tabs.Content>
 
-	{#if showStats}
-		<Tabs.Content value="stats" class="h-full">
-			{#if activeTab === 'stats'}
-				<ContainerStats
-					{container}
-					{stats}
-					{cpuUsagePercent}
-					{cpuLimit}
-					{memoryUsageFormatted}
-					{memoryLimitFormatted}
-					{memoryUsagePercent}
-					loading={!hasInitialStatsLoaded}
-					streamError={statsError}
-				/>
-			{/if}
-		</Tabs.Content>
-	{/if}
+	<!-- History outlives the container's run, so the tab stays available while it is stopped. -->
+	<Tabs.Content value="stats" class="h-full">
+		{#if activeTab === 'stats'}
+			<div class="space-y-8">
+				{#if showStats}
+					<ContainerStats
+						{container}
+						{stats}
+						{cpuUsagePercent}
+						{cpuLimit}
+						{memoryUsageFormatted}
+						{memoryLimitFormatted}
+						{memoryUsagePercent}
+						loading={!hasInitialStatsLoaded}
+						streamError={statsError}
+					/>
+				{/if}
+				<MetricsHistoryPanel environmentId={currentEnvId} target={{ kind: 'container', containerId: container.id }} />
+			</div>
+		{/if}
+	</Tabs.Content>
 
 	<Tabs.Content value="processes" class="h-full">
 		{#if activeTab === 'processes'}
@@ -682,12 +687,15 @@
 		<Tabs.Content value="shell" class="h-full">
 			{#if activeTab === 'shell' || shellOpened}
 				{#await import('../components/container-shell.svelte') then { default: ContainerShell }}
-					<ContainerShell
-						containerId={container?.id}
-						environmentId={currentEnvId}
-						labels={container?.labels}
-						name={container?.name}
-					/>
+					{#key `${currentEnvId}:${container.id}`}
+						<ContainerShell
+							containerId={container.id}
+							environmentId={currentEnvId}
+							config={container.config}
+							labels={container.labels}
+							name={container.name}
+						/>
+					{/key}
 				{/await}
 			{/if}
 		</Tabs.Content>

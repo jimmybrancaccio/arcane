@@ -20,8 +20,9 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/v1"
-	mobyClient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
+
+	mobyClient "github.com/moby/moby/client"
 
 	kit "kit.getarcane.app"
 	"kit.getarcane.app/cache"
@@ -29,7 +30,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/httpx"
 	"getarcane.dev/arcane/v3/pkg/timeouts"
 	"getarcane.dev/types/v3"
@@ -38,7 +39,7 @@ import (
 type (
 	Service struct {
 		docker        *dockerInternal.DockerClientService
-		settings      *settings.SettingsService
+		settings      *settingsInternal.SettingsService
 		remoteConfig  func(context.Context, string, registryInternal.ImageConfigOptions) (*v1.ConfigFile, error)
 		httpClient    *http.Client
 		releases      *cache.Cache[string, []githubRelease]
@@ -103,7 +104,7 @@ var (
 
 func NewService(
 	dockerService *dockerInternal.DockerClientService,
-	settingsService *settings.SettingsService,
+	settingsService *settingsInternal.SettingsService,
 	remoteConfig func(context.Context, string, registryInternal.ImageConfigOptions) (*v1.ConfigFile, error),
 ) *Service {
 	return &Service{

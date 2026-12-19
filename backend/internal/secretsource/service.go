@@ -20,14 +20,14 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/event"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/arcane/v3/internal/secretsource/children/infisical"
 	"getarcane.dev/types/v3"
 )
 
 type (
 	Service struct {
-		events  *event.EventService
+		events  *eventInternal.EventService
 		db      *database.DB
 		config  *config.Config
 		clients map[string]*infisical.Client
@@ -35,7 +35,7 @@ type (
 	}
 )
 
-func NewService(db *database.DB, cfg *config.Config, events *event.EventService) *Service {
+func NewService(db *database.DB, cfg *config.Config, events *eventInternal.EventService) *Service {
 	return &Service{events: events, db: db, config: cfg, clients: make(map[string]*infisical.Client)}
 }
 

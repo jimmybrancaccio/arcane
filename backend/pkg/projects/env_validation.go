@@ -13,7 +13,6 @@ import (
 	"github.com/compose-spec/compose-go/v2/consts"
 
 	"kit.getarcane.app/acfs"
-	acfstypes "kit.getarcane.app/acfs/types"
 
 	"getarcane.dev/types/v3"
 )
@@ -26,6 +25,7 @@ func BuildValidationEnvironment(ctx context.Context, projectsDirectory, projectP
 		fullEnvMap["PWD"] = projectPath
 	}
 
+	mergeRuntimeGlobalEnv(fullEnvMap, nil)
 	globalEnvPath := filepath.Join(projectsDirectory, GlobalEnvFileName)
 	globalEnv, err := ParseValidationEnvFile(ctx, globalEnvPath, fullEnvMap)
 	if err != nil {
@@ -57,7 +57,7 @@ func BuildValidationEnvironment(ctx context.Context, projectsDirectory, projectP
 }
 
 func ParseValidationEnvFile(ctx context.Context, path string, contextEnv EnvMap) (EnvMap, error) {
-	info, err := acfs.Host{}.Stat(ctx, path, acfstypes.StatOptions{FollowFinal: true})
+	info, err := acfs.Host{}.Stat(ctx, path, acfs.StatOptions{FollowFinal: true})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil

@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"getarcane.dev/arcane/v3/internal/common"
-	"getarcane.dev/arcane/v3/internal/project"
+	projectInternal "getarcane.dev/arcane/v3/internal/project"
 	"getarcane.dev/arcane/v3/internal/secretsource/children/infisical"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/types/v3"
@@ -212,7 +212,7 @@ func (w *Workloads) CleanupSetup(ctx context.Context, environmentID string, req 
 			expected[key] = value
 		}
 	}
-	return w.projects.RemoveVerifiedSecrets(ctx, project.SecretCleanupOptions{ProjectID: req.Owner.ID, Expected: expected, Backup: req.Backup, Actor: actor})
+	return w.projects.RemoveVerifiedSecrets(ctx, projectInternal.SecretCleanupOptions{ProjectID: req.Owner.ID, Expected: expected, Backup: req.Backup, Actor: actor})
 }
 
 func (w *Workloads) bindSetupProject(ctx context.Context, environmentID string, req types.SecretSetupRequest, target types.SecretTarget) error {

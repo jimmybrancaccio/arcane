@@ -21,7 +21,7 @@ import (
 	"gorm.io/gorm"
 
 	"getarcane.dev/arcane/v3/internal/common"
-	"getarcane.dev/arcane/v3/internal/event"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
 	"getarcane.dev/arcane/v3/pkg/agent"
 	"getarcane.dev/types/v3"
 )
@@ -239,7 +239,7 @@ func (s *Service) resolve(ctx context.Context, environmentID string, owner types
 		status := map[string]any{"checked_at": time.Now(), "last_error": ""}
 		if fetchErr != nil {
 			status["last_error"] = "Infisical fetch failed; check the source, target and required keys"
-			s.audit(ctx, event.EventTypeSecretFetchError, binding)
+			s.audit(ctx, eventInternal.EventTypeSecretFetchError, binding)
 			if err := s.db.WithContext(ctx).Model(&Binding{}).Where("id = ?", binding.ID).Updates(status).Error; err != nil {
 				return types.SecretResolution{}, err
 			}
@@ -249,9 +249,9 @@ func (s *Service) resolve(ctx context.Context, environmentID string, owner types
 			continue
 		}
 		hash := hashResolution(binding.Salt, resolved)
-		s.audit(ctx, event.EventTypeSecretFetch, binding)
+		s.audit(ctx, eventInternal.EventTypeSecretFetch, binding)
 		if binding.DeployedHash != "" && hash != binding.DeployedHash && hash != binding.SeenHash {
-			s.audit(ctx, event.EventTypeSecretChanged, binding)
+			s.audit(ctx, eventInternal.EventTypeSecretChanged, binding)
 		}
 		status["seen_hash"] = hash
 		status["keys"] = slices.Sorted(maps.Keys(values))

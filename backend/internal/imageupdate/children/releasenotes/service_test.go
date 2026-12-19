@@ -12,12 +12,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-openapi/testify/v2/assert"
+	"github.com/go-openapi/testify/v2/require"
 	"github.com/google/go-containerregistry/pkg/v1"
 	"github.com/libtnb/sqlite"
-	mobyClient "github.com/moby/moby/client"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+
+	mobyClient "github.com/moby/moby/client"
 
 	"kit.getarcane.app/sys/crypto"
 
@@ -25,7 +26,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	registryInternal "getarcane.dev/arcane/v3/internal/registry"
-	"getarcane.dev/arcane/v3/internal/settings"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 )
 
 type (
@@ -37,7 +38,7 @@ type (
 
 	testRecorder struct {
 		authorization atomic.Value
-		settings      *settings.SettingsService
+		settings      *settingsInternal.SettingsService
 		hits          atomic.Int32
 	}
 )
@@ -46,7 +47,7 @@ const (
 	testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
-func newTestDockerService(t *testing.T, labels map[string]string) (*dockerInternal.DockerClientService, *settings.SettingsService) {
+func newTestDockerService(t *testing.T, labels map[string]string) (*dockerInternal.DockerClientService, *settingsInternal.SettingsService) {
 	t.Helper()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -544,18 +545,18 @@ func noRemoteConfig(context.Context, string, registryInternal.ImageConfigOptions
 	return nil, nil
 }
 
-func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) (*dockerInternal.DockerClientService, *settings.SettingsService) {
+func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) (*dockerInternal.DockerClientService, *settingsInternal.SettingsService) {
 	t.Helper()
 
 	gormDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, gormDB.AutoMigrate(&settings.SettingVariable{}))
+	require.NoError(t, gormDB.AutoMigrate(&settingsInternal.SettingVariable{}))
 	db := &database.DB{DB: gormDB}
-	settingsService, err := settings.NewSettingsService(settings.SettingsServiceParams{
+	settingsService, err := settingsInternal.NewSettingsService(settingsInternal.SettingsServiceParams{
 		Ctx:    t.Context(),
 		DB:     db,
 		Config: &config.Config{},
-		Env:    settings.Env{},
+		Env:    settingsInternal.Env{},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context()))) })

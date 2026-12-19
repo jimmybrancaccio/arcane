@@ -68,6 +68,7 @@
 	import ServiceOverview from '../components/service-overview.svelte';
 	import ServiceStorage from '../components/service-storage.svelte';
 	import ServiceTasksPanel from '../components/service-tasks-panel.svelte';
+	import { confirmDeleteService } from '../delete-service';
 
 	let { data } = $props();
 	const serviceQuery = createQuery(() => swarmServiceQuery(data.envId, data.serviceId));
@@ -357,27 +358,14 @@
 
 	function handleDelete() {
 		// Captured now: the dialog outlives navigation to another service.
-		const target = { id: service.id, envId, name: serviceName };
-		openConfirmDialog({
-			title: m.common_delete_title({ resource: m.swarm_service() }),
-			message: m.common_delete_confirm({ resource: m.swarm_service() }),
-			confirm: {
-				label: m.common_delete(),
-				destructive: true,
-				action: async () => {
-					isLoading.remove = true;
-					await handleApiResultWithCallbacks({
-						result: await tryCatch(swarmService.removeService(target.id, target.envId)),
-						message: m.common_delete_failed({ resource: `${m.swarm_service()} "${target.name}"` }),
-						setLoadingState: (v) => (isLoading.remove = v),
-						onSuccess: async () => {
-							toast.success(m.common_delete_success({ resource: `${m.swarm_service()} "${target.name}"` }));
-							if (service?.id === target.id) goto(resolve('/(app)/swarm/services'));
-						}
-					});
-				}
+		const target = { id: service.id, environmentId: envId, name: serviceName };
+		confirmDeleteService(
+			target,
+			(loading) => (isLoading.remove = loading),
+			() => {
+				if (service?.id === target.id) goto(resolve('/(app)/swarm/services'));
 			}
-		});
+		);
 	}
 
 	async function handleScale() {
@@ -424,9 +412,9 @@
 		{/snippet}
 
 		{#snippet tabContent(_activeTab)}
-			<Tabs.Content value="secrets" class="h-full overflow-y-auto"
-				><SecretBindings environmentId={envId} owner={{ kind: 'service', id: service.id }} /></Tabs.Content
-			>
+			<Tabs.Content value="secrets" class="h-full overflow-y-auto">
+				<SecretBindings environmentId={envId} owner={{ kind: 'service', id: service.id }} />
+			</Tabs.Content>
 			<Tabs.Content value="overview" class="h-full">
 				<ServiceOverview {service} {serviceName} {serviceImage} {serviceMode} {desiredReplicas} {labels} />
 			</Tabs.Content>

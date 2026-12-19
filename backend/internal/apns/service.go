@@ -30,9 +30,9 @@ import (
 	"getarcane.dev/arcane/v3/internal/common"
 	"getarcane.dev/arcane/v3/internal/config"
 	"getarcane.dev/arcane/v3/internal/database"
-	"getarcane.dev/arcane/v3/internal/event"
-	"getarcane.dev/arcane/v3/internal/role"
-	"getarcane.dev/arcane/v3/internal/settings"
+	eventInternal "getarcane.dev/arcane/v3/internal/event"
+	roleInternal "getarcane.dev/arcane/v3/internal/role"
+	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
 	"getarcane.dev/arcane/v3/pkg/authz"
 	"getarcane.dev/arcane/v3/pkg/notifications"
 	"getarcane.dev/types/v3"
@@ -42,9 +42,9 @@ type (
 	ApnsService struct {
 		db         *database.DB
 		config     *config.Config
-		settings   *settings.SettingsService
-		roles      *role.RoleService
-		events     *event.EventService
+		settings   *settingsInternal.SettingsService
+		roles      *roleInternal.RoleService
+		events     *eventInternal.EventService
 		httpClient *http.Client
 
 		lifecycleCtx context.Context
@@ -59,9 +59,9 @@ type (
 		LifecycleCtx    context.Context
 		DB              *database.DB
 		Config          *config.Config
-		SettingsService *settings.SettingsService
-		RoleService     *role.RoleService
-		EventService    *event.EventService
+		SettingsService *settingsInternal.SettingsService
+		RoleService     *roleInternal.RoleService
+		EventService    *eventInternal.EventService
 		HTTPClient      *http.Client
 	}
 
@@ -104,9 +104,9 @@ func (s *ApnsService) Enabled(ctx context.Context) bool {
 	return !s.config.AgentEnabled && s.settings.GetBoolSetting(ctx, "apnsEnabled")
 }
 
-func (s *ApnsService) signer(ctx context.Context) (*relaySigner, error) {
+func (s *ApnsService) signer(ctx context.Context, channelID string) (*relaySigner, error) {
 	stored := s.settings.GetStringSetting(ctx, "apnsSigningKey")
-	algorithm := "ml-dsa-87"
+	var algorithm string
 	var seed []byte
 	if stored != "" {
 		decrypted, err := crypto.Decrypt(stored)
@@ -122,7 +122,12 @@ func (s *ApnsService) signer(ctx context.Context) (*relaySigner, error) {
 			return nil, fmt.Errorf("failed to decode push signing key: %w", err)
 		}
 		algorithm = alg
-	} else {
+	}
+	if stored == "" && channelID != "" {
+		return nil, errors.New("missing signing key for registered push channel")
+	}
+	if stored == "" || (algorithm == "ed25519" && channelID == "") {
+		algorithm = "ml-dsa-87"
 		seed = make([]byte, 32)
 		if _, err := io.ReadFull(rand.Reader, seed); err != nil {
 			return nil, fmt.Errorf("failed to generate push signing key: %w", err)
@@ -137,8 +142,10 @@ func (s *ApnsService) signer(ctx context.Context) (*relaySigner, error) {
 	}
 
 	switch algorithm {
-	// Stored keys from before ML-DSA-87 keep working until their channel is revoked.
 	case "ed25519":
+		if len(seed) != ed25519.SeedSize {
+			return nil, errors.New("invalid legacy push signing key length")
+		}
 		key := ed25519.NewKeyFromSeed(seed)
 		return &relaySigner{
 			algorithm: algorithm,
@@ -192,11 +199,16 @@ func (s *ApnsService) EnsureChannel(ctx context.Context) (string, *relaySigner, 
 	}
 	s.channelMu.Lock()
 	defer s.channelMu.Unlock()
-	signer, err := s.signer(ctx)
+	channelID := s.settings.GetStringSetting(ctx, "apnsChannelId")
+	signer, err := s.signer(ctx, channelID)
 	if err != nil {
 		return "", nil, err
 	}
-	if channelID := s.settings.GetStringSetting(ctx, "apnsChannelId"); channelID != "" {
+	// Only explicit revocation may use the old key: it clears paired devices and the outbox.
+	if signer.algorithm == "ed25519" {
+		return "", nil, common.ErrApnsRepairRequired
+	}
+	if channelID != "" {
 		return channelID, signer, nil
 	}
 	body, err := json.Marshal(map[string]string{"algorithm": signer.algorithm, "publicKey": base64.StdEncoding.EncodeToString(signer.publicKey)})
@@ -245,7 +257,7 @@ func (s *ApnsService) RevokeChannel(ctx context.Context) error {
 	defer s.channelMu.Unlock()
 	channelID := s.settings.GetStringSetting(ctx, "apnsChannelId")
 	if channelID != "" {
-		signer, err := s.signer(ctx)
+		signer, err := s.signer(ctx, channelID)
 		if err != nil {
 			return err
 		}
@@ -309,6 +321,15 @@ func (s *ApnsService) IssuePairingToken(ctx context.Context) (types.ApnsPairingT
 	return types.ApnsPairingToken{Token: token, ChannelID: channelID, ExpiresAt: expiresAt}, nil
 }
 
+// repairRequired reports a registered channel still signed by a legacy ed25519 key, which EnsureChannel refuses.
+func (s *ApnsService) repairRequired(ctx context.Context) bool {
+	if s.settings.GetStringSetting(ctx, "apnsChannelId") == "" {
+		return false
+	}
+	decrypted, err := crypto.Decrypt(s.settings.GetStringSetting(ctx, "apnsSigningKey"))
+	return err == nil && strings.HasPrefix(decrypted, "ed25519:")
+}
+
 func deviceDTO(d Device) types.ApnsDevice {
 	return types.ApnsDevice{
 		ID:             d.ID,
@@ -331,10 +352,11 @@ func (s *ApnsService) Status(ctx context.Context, userID string) (types.ApnsStat
 		deviceDTOs = append(deviceDTOs, deviceDTO(d))
 	}
 	return types.ApnsStatus{
-		Enabled:   enabled,
-		RelayURL:  s.config.ApnsRelayUrl,
-		ChannelID: kit.Ternary(enabled, s.settings.GetStringSetting(ctx, "apnsChannelId"), ""),
-		Devices:   deviceDTOs,
+		Enabled:        enabled,
+		RepairRequired: enabled && s.repairRequired(ctx),
+		RelayURL:       s.config.ApnsRelayUrl,
+		ChannelID:      kit.Ternary(enabled, s.settings.GetStringSetting(ctx, "apnsChannelId"), ""),
+		Devices:        deviceDTOs,
 	}, nil
 }
 
@@ -348,14 +370,8 @@ func (s *ApnsService) RegisterDevice(ctx context.Context, userID string, req typ
 	events := req.Events
 	if events == nil {
 		events = map[string]bool{}
-		for _, t := range []notifications.NotificationEventType{
-			notifications.NotificationEventImageUpdate,
-			notifications.NotificationEventContainerUpdate,
-			notifications.NotificationEventVulnerabilityFound,
-			notifications.NotificationEventPruneReport,
-			notifications.NotificationEventAutoHeal,
-		} {
-			events[string(t)] = true
+		for _, t := range notifications.AllNotificationEventTypes {
+			events[string(t)] = t.EnabledByDefault()
 		}
 	}
 	environmentIDs := database.StringSlice(req.EnvironmentIDs)
@@ -477,6 +493,11 @@ func (s *ApnsService) Enqueue(ctx context.Context, environmentID, environmentNam
 	if !s.Enabled(ctx) {
 		return false, nil
 	}
+	if s.repairRequired(ctx) {
+		// Not an error: callers that track delivery would retry it until devices pair again.
+		slog.WarnContext(ctx, "Mobile push skipped", "error", common.ErrApnsRepairRequired)
+		return false, nil
+	}
 	recipients, err := s.recipients(ctx, environmentID, eventType)
 	if err != nil || len(recipients) == 0 {
 		return false, err
@@ -515,6 +536,30 @@ func (s *ApnsService) Enqueue(ctx context.Context, environmentID, environmentNam
 		if containerID, _ := metadata["containerID"].(string); containerID != "" {
 			route = types.ApnsRoute{Kind: "container", EnvironmentID: environmentID, ID: containerID}
 		}
+	case notifications.NotificationEventContainerOOM, notifications.NotificationEventContainerDied, notifications.NotificationEventContainerUnhealthy:
+		severity = "warning"
+		switch eventType {
+		case notifications.NotificationEventContainerOOM:
+			title = "Container out of memory"
+		case notifications.NotificationEventContainerUnhealthy:
+			title = "Container unhealthy"
+		default:
+			title = "Container crashed"
+		}
+		body = fmt.Sprintf("%s in %s", subject, environmentName)
+		if containerID, _ := metadata["containerID"].(string); containerID != "" {
+			route = types.ApnsRoute{Kind: "container", EnvironmentID: environmentID, ID: containerID}
+		}
+	case notifications.NotificationEventDeploymentSuccessful, notifications.NotificationEventDeploymentFailed:
+		title = "Deployment successful"
+		if eventType == notifications.NotificationEventDeploymentFailed {
+			title, severity = "Deployment failed", "warning"
+		}
+		body = fmt.Sprintf("%s in %s (%v, %v)", subject, environmentName, metadata["source"], metadata["elapsed"])
+	case notifications.NotificationEventMetricsAlert:
+		resolved, _ := metadata["resolved"].(bool)
+		title, severity = kit.Ternary(resolved, "Metrics recovered", "Metrics alert"), kit.Ternary(resolved, "info", "warning")
+		body = fmt.Sprintf("%s in %s", subject, environmentName)
 	}
 	envelope := types.ApnsEnvelope{
 		Version:         1,
@@ -569,7 +614,11 @@ func (s *ApnsService) recipients(ctx context.Context, environmentID string, even
 			ps = resolved
 			permissions[d.UserID] = ps
 		}
-		if !ps.Allows(authz.PermContainersList, environmentID) {
+		permission := authz.PermContainersList
+		if eventType == notifications.NotificationEventDeploymentSuccessful || eventType == notifications.NotificationEventDeploymentFailed {
+			permission = authz.PermProjectsList
+		}
+		if !ps.Allows(permission, environmentID) {
 			continue
 		}
 		recipients = append(recipients, d.RecipientID)
@@ -607,6 +656,15 @@ func (s *ApnsService) drainOutbox(ctx context.Context) error {
 		return nil
 	}
 	channelID, signer, err := s.EnsureChannel(ctx)
+	if errors.Is(err, common.ErrApnsRepairRequired) {
+		// These can never be sent from this channel; re-pairing clears the outbox anyway.
+		for _, entry := range entries {
+			var envelope types.ApnsEnvelope
+			// Ignored: the row is dropped either way, and a bad envelope only blanks the failure event's title.
+			_ = json.Unmarshal([]byte(entry.Envelope), &envelope)
+			s.finishOutbox(ctx, entry, envelope, err.Error())
+		}
+	}
 	if err != nil {
 		slog.WarnContext(ctx, "Push outbox drain skipped", "error", err)
 		return err
@@ -685,9 +743,9 @@ func (s *ApnsService) finishOutbox(ctx context.Context, entry OutboxEntry, envel
 	if failure == "" {
 		return
 	}
-	if _, err := s.events.CreateEvent(ctx, event.CreateEventRequest{
-		Type:          event.EventTypeNotificationSend,
-		Severity:      event.EventSeverityError,
+	if _, err := s.events.CreateEvent(ctx, eventInternal.CreateEventRequest{
+		Type:          eventInternal.EventTypeNotificationSend,
+		Severity:      eventInternal.EventSeverityError,
 		Title:         "Notification failed via mobile push",
 		Description:   fmt.Sprintf("%s: %s", envelope.Title, failure),
 		ResourceType:  new("notification"),

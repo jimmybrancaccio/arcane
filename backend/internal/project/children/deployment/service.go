@@ -16,32 +16,32 @@ import (
 	"github.com/docker/compose/v5/pkg/api"
 
 	"kit.getarcane.app/acfs"
-	buildtypes "kit.getarcane.app/builds/types"
+	buildapi "kit.getarcane.app/builds/api"
 	kitfs "kit.getarcane.app/fs"
 	"kit.getarcane.app/updater/refs"
 
-	"getarcane.dev/arcane/v3/internal/build"
+	buildInternal "getarcane.dev/arcane/v3/internal/build"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
-	"getarcane.dev/arcane/v3/internal/image"
+	imageInternal "getarcane.dev/arcane/v3/internal/image"
 	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/types/v3"
 )
 
 type (
 	Builder interface {
-		BuildImage(ctx context.Context, environmentID string, req buildtypes.BuildRequest, progressWriter io.Writer, serviceName string, user *types.Actor) (*buildtypes.BuildResult, error)
-		BuildSettings() buildtypes.BuildSettings
-		RebuildFromSource(ctx context.Context, imageRef string, options build.SourceRebuildOptions) (bool, error)
+		BuildImage(ctx context.Context, environmentID string, req types.BuildRequest, progressWriter io.Writer, serviceName string, user *types.Actor) (*buildapi.BuildResult, error)
+		BuildSettings() buildapi.BuildSettings
+		RebuildFromSource(ctx context.Context, imageRef string, options buildInternal.SourceRebuildOptions) (bool, error)
 	}
 
 	Service struct {
-		imageService  *image.ImageService
+		imageService  *imageInternal.ImageService
 		dockerService *dockerInternal.DockerClientService
 		buildService  Builder
 	}
 )
 
-func New(imageService *image.ImageService, dockerService *dockerInternal.DockerClientService, buildService Builder) *Service {
+func New(imageService *imageInternal.ImageService, dockerService *dockerInternal.DockerClientService, buildService Builder) *Service {
 	return &Service{
 		imageService:  imageService,
 		dockerService: dockerService,
@@ -94,7 +94,7 @@ func (s *Service) RebuildSourceServices(ctx context.Context, compProj *composeTy
 		if svc.Build == nil || svc.Image == "" || !projects.ServiceSelected(selected, name) {
 			continue
 		}
-		if _, err := s.buildService.RebuildFromSource(ctx, svc.Image, build.SourceRebuildOptions{
+		if _, err := s.buildService.RebuildFromSource(ctx, svc.Image, buildInternal.SourceRebuildOptions{
 			Progress:    progress,
 			User:        cmp.Or(user, &types.SystemUser),
 			ScanCurrent: false,
@@ -110,22 +110,29 @@ func (s *Service) ImageOperations(user *types.Actor, credentials []types.Contain
 		Exists:     s.imageService.ImageExistsLocally,
 		LastTagged: s.imageService.ImageLastTagTime,
 		Pull: func(ctx context.Context, ref string, progress io.Writer) error {
-			if handled, err := s.buildService.RebuildFromSource(ctx, ref, build.SourceRebuildOptions{
+			pinned := pinnedImages[refs.NormalizeImageUpdateRef(ref)]
+			if refs.IsImageIDLikeReference(pinned) {
+				return s.imageService.RequireLocalImage(ctx, ref, pinned)
+			}
+			if handled, err := s.buildService.RebuildFromSource(ctx, ref, buildInternal.SourceRebuildOptions{
 				Progress:    progress,
 				User:        cmp.Or(user, &types.SystemUser),
 				ScanCurrent: false,
 			}); handled || err != nil {
 				return err
 			}
-			return s.imageService.Pull(ctx, image.PullRequest{
-				Ref:         cmp.Or(pinnedImages[refs.NormalizeImageUpdateRef(ref)], ref),
+			if pullErr := s.imageService.Pull(ctx, imageInternal.PullRequest{
+				Ref:         cmp.Or(pinned, ref),
 				Tag:         ref,
 				Progress:    progress,
 				User:        *cmp.Or(user, &types.SystemUser),
 				Credentials: credentials,
-			})
+			}); pullErr != nil {
+				return &projects.RegistryPullError{Err: pullErr}
+			}
+			return nil
 		},
-		Build: func(ctx context.Context, request buildtypes.BuildRequest, progress io.Writer, service string) error {
+		Build: func(ctx context.Context, request types.BuildRequest, progress io.Writer, service string) error {
 			_, err := s.buildService.BuildImage(ctx, types.LocalDockerEnvironmentID, request, progress, service, user)
 			return err
 		},

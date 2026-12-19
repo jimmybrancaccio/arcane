@@ -12,6 +12,7 @@ import type { Event } from '#lib/types/event.js';
 import type { ImageUsageCounts } from '#lib/types/image.js';
 import type { JobStatus } from '#lib/types/jobschedule.js';
 import type { RunStatus } from '#lib/types/scheduler.js';
+import type { Settings } from '#lib/types/settings.js';
 import type { SystemDiskUsage, SystemStats } from '#lib/types/system.js';
 import type { DashboardEnvironmentOverview } from '#lib/types/ui/dashboard.js';
 import type { VersionInfo } from '#lib/types/version.js';
@@ -41,7 +42,7 @@ export function getRoleBadge(environment: Environment): { text: string; variant:
 	return { text: m.agent(), variant: 'gray' };
 }
 
-export function getResolvedStatusLabel(environment: Environment): string {
+function getResolvedStatusLabel(environment: Environment): string {
 	switch (resolveEnvironmentStatus(environment)) {
 		case 'online':
 			return m.common_online();
@@ -104,6 +105,30 @@ export function formatPercent(value: number | null | undefined): string {
 
 export function getCpuMetric(stats: SystemStats | null): number | null {
 	return stats?.cpuUsage ?? null;
+}
+
+export function getTemperatureMetric(stats: SystemStats | null): number | null {
+	return stats?.cpuTemperature ?? stats?.diskTemperature ?? stats?.memoryTemperature ?? null;
+}
+
+export function getTemperatureLabel(stats: SystemStats | null): string {
+	if (!stats) return m.cpu_temperature();
+	if (stats.cpuTemperature !== undefined) return m.cpu_temperature();
+	if (stats.diskTemperature !== undefined) return m.disk_temperature();
+	if (stats.memoryTemperature !== undefined) return m.memory_temperature();
+	return m.cpu_temperature();
+}
+
+export function getTemperatureDetails(stats: SystemStats | null): string | undefined {
+	if (!stats) return undefined;
+	const lines: string[] = [];
+	if (stats.cpuTemperature !== undefined)
+		lines.push(`${m.cpu_temperature()}: ${m.temperature_celsius({ value: stats.cpuTemperature.toFixed(1) })}`);
+	if (stats.memoryTemperature !== undefined)
+		lines.push(`${m.memory_temperature()}: ${m.temperature_celsius({ value: stats.memoryTemperature.toFixed(1) })}`);
+	if (stats.diskTemperature !== undefined)
+		lines.push(`${m.disk_temperature()}: ${m.temperature_celsius({ value: stats.diskTemperature.toFixed(1) })}`);
+	return lines.length > 0 ? lines.join('\n') : undefined;
 }
 
 export function getMemoryMetric(stats: SystemStats | null): number | null {
@@ -185,6 +210,8 @@ export interface AttentionSources {
 	events: EnvironmentEvent[];
 	findings: EnvironmentRow<RiskFinding>[];
 	disk: ReadonlyMap<string, DiskPressure>;
+	/** Each environment's settings once known; disk items wait for them, and unset thresholds use the defaults. */
+	settings: ReadonlyMap<string, Partial<Settings>>;
 	jobs: EnvironmentJob[];
 	activityGroups: CollapsedActivity[];
 	expiringApiKeys: ApiKey[];
@@ -217,16 +244,35 @@ function failedJobHref(environmentId: string, jobId: string): string {
 	return resolve(`/(app)/agents/[id]?tab=history&job=${encodeURIComponent(jobId)}`, { id: environmentId });
 }
 
+function isBatchImageCheck(activity: Activity): boolean {
+	return activity.type === 'image_update_check' && activity.resourceType === 'images';
+}
+
+/** Tells apart operations that share a type and resource: a project's jobs, and check-all from partial image checks. */
+function activityScope(activity: Activity): string {
+	if (activity.type === 'project_job_run') {
+		const job = activity.metadata?.['job'];
+		return typeof job === 'string' ? job : '';
+	}
+	if (isBatchImageCheck(activity) && activity.metadata?.['all'] === true) return 'all';
+	return '';
+}
+
+function activityGroupKey(activity: Activity, status = activity.status, scope = activityScope(activity)): string {
+	return [
+		activity.type,
+		activity.resourceType ?? '',
+		activity.resourceId || activity.resourceName || '',
+		scope,
+		status,
+		activity.sourceEnvironmentId || activity.environmentId
+	].join('|');
+}
+
 export function collapseActivities(activities: Activity[]): CollapsedActivity[] {
 	const groups = new Map<string, CollapsedActivity>();
 	for (const activity of activities) {
-		const key = [
-			activity.type,
-			activity.resourceType ?? '',
-			activity.resourceId || activity.resourceName || '',
-			activity.status,
-			activity.sourceEnvironmentId || activity.environmentId
-		].join('|');
+		const key = activityGroupKey(activity);
 		const existing = groups.get(key);
 		groups.set(key, existing ? { ...existing, ids: [...existing.ids, activity.id] } : { key, activity, ids: [activity.id] });
 	}
@@ -269,6 +315,7 @@ function failedJobAndRepeatedFailureItems(sources: AttentionSources): AttentionI
 			return { ...entry, group: failedGroups.find((group) => group.ids.some((id) => runActivityIds.has(id))) };
 		});
 	const jobGroupKeys = new Set(failedJobs.flatMap(({ group }) => (group ? [group.key] : [])));
+	const groupsByKey = new Map(sources.activityGroups.map((group) => [group.key, group]));
 
 	return [
 		...failedJobs.map(({ environmentId, job, group }): AttentionItem => ({
@@ -286,11 +333,16 @@ function failedJobAndRepeatedFailureItems(sources: AttentionSources): AttentionI
 		...failedGroups
 			.filter((group) => {
 				const failedAt = parseInstant(group.activity.endedAt || group.activity.startedAt);
+				// A later success of the same operation means it recovered; only a check-all covers a batch image check.
+				const scope = isBatchImageCheck(group.activity) ? 'all' : activityScope(group.activity);
+				const succeeded = groupsByKey.get(activityGroupKey(group.activity, 'success', scope))?.activity;
+				const succeededAt = parseInstant(succeeded?.endedAt || succeeded?.startedAt);
 				return (
 					!jobGroupKeys.has(group.key) &&
 					group.ids.length >= REPEATED_FAILURE_THRESHOLD &&
 					failedAt !== null &&
-					Temporal.Instant.compare(failedAt, cutoff) >= 0
+					Temporal.Instant.compare(failedAt, cutoff) >= 0 &&
+					(succeededAt === null || Temporal.Instant.compare(succeededAt, failedAt) < 0)
 				);
 			})
 			.map(({ key, activity, ids }): AttentionItem => {
@@ -314,6 +366,11 @@ function failedJobAndRepeatedFailureItems(sources: AttentionSources): AttentionI
 	];
 }
 
+function eventMetadataText(value: unknown, fallback = ''): string {
+	if (typeof value === 'string' || typeof value === 'number') return String(value);
+	return fallback;
+}
+
 function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant): AttentionItem[] {
 	const cutoff = now.subtract({ hours: CONTAINER_EVENT_WINDOW_HOURS });
 	const latest = new Map<string, EnvironmentEvent>();
@@ -334,11 +391,7 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 			started.set(key, Math.max(started.get(key) ?? 0, atMs));
 			continue;
 		}
-		const exitCode = event.metadata?.['exitCode'];
-		const failedExit =
-			event.type === 'container.die' &&
-			(typeof exitCode === 'number' || typeof exitCode === 'string') &&
-			String(exitCode) !== '0';
+		const failedExit = event.type === 'container.die' && eventMetadataText(event.metadata?.['exitCode'], '0') !== '0';
 		if (failedExit) failures.set(key, (failures.get(key) ?? 0) + 1);
 		if (!failedExit && event.type !== 'container.oom') continue;
 		const existing = latest.get(key);
@@ -356,14 +409,11 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 			if (startedAt <= failedAt) return true;
 			return (failures.get(key) ?? 0) > 1 && startedAt > quietSince;
 		})
-		.map(([key, entry]) => {
-			const metadataName = entry.event.metadata?.['name'];
-			return {
-				key,
-				entry,
-				name: entry.event.resourceName || (typeof metadataName === 'string' ? metadataName : (entry.event.resourceId ?? ''))
-			};
-		});
+		.map(([key, entry]) => ({
+			key,
+			entry,
+			name: entry.event.resourceName || eventMetadataText(entry.event.metadata?.['name'], entry.event.resourceId)
+		}));
 	const nameCounts = new Map<string, number>();
 	for (const { entry, name } of failing) {
 		nameCounts.set(`${entry.environmentId}:${name}`, (nameCounts.get(`${entry.environmentId}:${name}`) ?? 0) + 1);
@@ -372,11 +422,7 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 		const sharedName = (nameCounts.get(`${environmentId}:${displayName}`) ?? 0) > 1;
 		const name = sharedName ? m.name_with_short_id({ name: displayName, id: (event.resourceId ?? '').slice(0, 8) }) : displayName;
 		const oom = event.type === 'container.oom';
-		const exitCode = event.metadata?.['exitCode'];
-		let title = m.name_exited_with_code({
-			name,
-			code: typeof exitCode === 'number' || typeof exitCode === 'string' ? String(exitCode) : ''
-		});
+		let title = m.name_exited_with_code({ name, code: eventMetadataText(event.metadata?.['exitCode']) });
 		if (oom) {
 			title = m.name_ran_out_of_memory({ name });
 		}
@@ -402,8 +448,17 @@ function containerEventItems(events: EnvironmentEvent[], now: Temporal.Instant):
 
 export function diskPressure(stats: SystemStats | null): DiskPressure | null {
 	const percent = getDiskMetric(stats);
-	if (percent === null || Math.round(percent) < DISK_WARNING_PERCENT) return null;
+	if (percent === null) return null;
 	return { percent: Math.round(percent), detail: getCapacityLabel(stats?.diskUsage, stats?.diskTotal) };
+}
+
+/** A threshold of 0 turns that level off. */
+function diskSeverity(percent: number, settings: Partial<Settings>): AttentionSeverity | null {
+	const critical = settings.dashboardDiskCriticalPercent ?? DISK_CRITICAL_PERCENT;
+	const warning = settings.dashboardDiskWarningPercent ?? DISK_WARNING_PERCENT;
+	if (critical > 0 && percent >= critical) return 'critical';
+	if (warning > 0 && percent >= warning) return 'warning';
+	return null;
 }
 
 function hardenedImageItems(environmentId: string, counts: ImageUsageCounts | undefined): AttentionItem[] {
@@ -499,11 +554,13 @@ export function buildAttentionItems(sources: AttentionSources): AttentionItem[] 
 		...online.flatMap((environment) => hardenedImageItems(environment.id, sources.images.get(environment.id))),
 		...online.flatMap((environment): AttentionItem[] => {
 			const disk = sources.disk.get(environment.id);
-			if (!disk) return [];
+			const settings = sources.settings.get(environment.id);
+			const severity = disk && settings ? diskSeverity(disk.percent, settings) : null;
+			if (!disk || !severity) return [];
 			return [
 				{
 					key: `disk:${environment.id}`,
-					severity: disk.percent >= DISK_CRITICAL_PERCENT ? 'critical' : 'warning',
+					severity,
 					environmentId: environment.id,
 					title: m.disk_percent_full({ percent: disk.percent }),
 					detail: disk.detail,

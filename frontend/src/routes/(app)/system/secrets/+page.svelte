@@ -66,18 +66,20 @@
 						onclick={() => {
 							selected = null;
 							open = true;
-						}}>{m.add_secret_source()}</Button
-					>{/if}
+						}}
+					>
+						{m.add_secret_source()}
+					</Button>{/if}
 			</div>
 			{#if sources.error}<p role="alert" class="text-destructive">{extractApiErrorMessage(sources.error)}</p>{/if}
 			<div class="grid gap-4 lg:grid-cols-2">
 				{#each sources.data ?? [] as source (source.id)}
 					<Card.Root>
-						<Card.Header
-							><Card.Title>{source.name}</Card.Title><Card.Description>{source.settings.host}</Card.Description></Card.Header
-						>
-						<Card.Content
-							><div class="flex flex-col gap-3">
+						<Card.Header>
+							<Card.Title>{source.name}</Card.Title><Card.Description>{source.settings.host}</Card.Description>
+						</Card.Header>
+						<Card.Content>
+							<div class="flex flex-col gap-3">
 								<p class="text-sm text-muted-foreground">
 									{source.settings.defaults.environment} · {source.settings.defaults.path}
 								</p>
@@ -89,11 +91,13 @@
 											onclick={() => {
 												selected = source;
 												open = true;
-											}}>{m.common_edit()}</Button
-										><Button variant="destructive" onclick={() => remove(source)}>{m.common_delete()}</Button>
+											}}
+										>
+											{m.common_edit()}
+										</Button><Button variant="destructive" onclick={() => remove(source)}>{m.common_delete()}</Button>
 									</div>{/if}
-							</div></Card.Content
-						>
+							</div>
+						</Card.Content>
 					</Card.Root>
 				{/each}
 			</div>

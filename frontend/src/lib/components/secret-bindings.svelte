@@ -252,11 +252,11 @@
 
 {#if canUse}
 	<Card.Root>
-		<Card.Header
-			><Card.Title>{m.secret_sources()}</Card.Title><Card.Description>{m.no_secret_values_shown()}</Card.Description></Card.Header
-		>
-		<Card.Content
-			><div class="flex flex-col gap-5">
+		<Card.Header>
+			<Card.Title>{m.secret_sources()}</Card.Title><Card.Description>{m.no_secret_values_shown()}</Card.Description>
+		</Card.Header>
+		<Card.Content>
+			<div class="flex flex-col gap-5">
 				{#if sources.error || bindings.error}<p role="alert" class="text-destructive">
 						{extractApiErrorMessage(sources.error ?? bindings.error)}
 					</p>{/if}
@@ -279,20 +279,24 @@
 						<div class="flex gap-2">
 							<Button variant="outline" onclick={() => edit(binding)}>{m.common_edit()}</Button><Button
 								variant="outline"
-								onclick={() => remove(binding.id)}>{m.remove_binding()}</Button
+								onclick={() => remove(binding.id)}
 							>
+								{m.remove_binding()}
+							</Button>
 						</div>
 					</div>
 				{:else}<p class="text-muted-foreground">{m.no_secret_bindings()}</p>{/each}
 				<div class="flex flex-wrap gap-3">
-					<Button variant="outline" disabled={!sourceId || busy} onclick={() => browse('projects')}
-						>{m.browse_infisical_projects()}</Button
-					>
+					<Button variant="outline" disabled={!sourceId || busy} onclick={() => browse('projects')}>
+						{m.browse_infisical_projects()}
+					</Button>
 					<Button
 						variant="outline"
 						disabled={!sourceId || !target.projectId || !target.environment || busy}
-						onclick={() => browse('folders')}>{m.browse_infisical_folders()}</Button
+						onclick={() => browse('folders')}
 					>
+						{m.browse_infisical_folders()}
+					</Button>
 				</div>
 				{#if browseError}<p role="alert" class="text-destructive">{browseError}</p>{/if}
 				{#if browseProjects.length}
@@ -367,8 +371,10 @@
 					<Button
 						variant="outline"
 						onclick={reviewSuggestions}
-						disabled={busy || stalePreview || suggestions.status !== 'available'}>{m.suggest_secret_mappings()}</Button
+						disabled={busy || stalePreview || suggestions.status !== 'available'}
 					>
+						{m.suggest_secret_mappings()}
+					</Button>
 					<p class="text-sm text-muted-foreground">{m.review_secret_mapping_suggestions()}</p>
 					{#if suggestions.status === 'missing'}<p role="status">
 							{m.secret_mapping_source_missing()}
@@ -405,8 +411,10 @@
 								variant="ghost"
 								onclick={() => {
 									mappings = mappings.filter((_, i) => i !== index);
-								}}>{m.common_delete()}</Button
+								}}
 							>
+								{m.common_delete()}
+							</Button>
 						</div>
 						{#if mapping.delivery === 'file'}
 							<Input aria-label={m.secret_file_uid()} placeholder="0" bind:value={mapping.uid} />
@@ -459,19 +467,21 @@
 									...mappings,
 									{ key: manualKey, name: manualKey, delivery: 'environment', service: manualService.trim() }
 								];
-							}}>{m.add_secret_mapping()}</Button
+							}}
 						>
+							{m.add_secret_mapping()}
+						</Button>
 					</div>
 				{/if}
 				<div class="flex items-center gap-3">
-					<Switch id={`${prefix}-required`} bind:checked={required} /><Label for={`${prefix}-required`}
-						>{m.required_secrets()}</Label
-					>
+					<Switch id={`${prefix}-required`} bind:checked={required} /><Label for={`${prefix}-required`}>
+						{m.required_secrets()}
+					</Label>
 				</div>
 				<div class="flex items-center gap-3">
-					<Switch id={`${prefix}-automatic`} bind:checked={autoRollout} /><Label for={`${prefix}-automatic`}
-						>{m.automatic_secret_rollout()}</Label
-					>
+					<Switch id={`${prefix}-automatic`} bind:checked={autoRollout} /><Label for={`${prefix}-automatic`}>
+						{m.automatic_secret_rollout()}
+					</Label>
 				</div>
 				<p class="text-sm text-muted-foreground">{m.automatic_secret_rollout_description()}</p>
 				{#if owner.id && owner.kind === 'project' && hasPermission('secret-sources:manage', environmentId)}
@@ -499,12 +509,12 @@
 					{onDraft ? m.use_secret_mappings_description() : m.save_and_redeploy_description()}
 				</p>
 				<div class="flex flex-wrap gap-2">
-					<Button onclick={save} disabled={!canSubmit}
-						>{#if onDraft}{m.use_secret_mappings()}{:else if busy}{m.saving_and_redeploying()}{:else}{m.projects_save_and_redeploy()}{/if}</Button
-					>
+					<Button onclick={save} disabled={!canSubmit}>
+						{#if onDraft}{m.use_secret_mappings()}{:else if busy}{m.saving_and_redeploying()}{:else}{m.projects_save_and_redeploy()}{/if}
+					</Button>
 					<Button variant="outline" onclick={check} disabled={busy || Boolean(onDraft)}>{m.check_secrets()}</Button>
 				</div>
-			</div></Card.Content
-		>
+			</div>
+		</Card.Content>
 	</Card.Root>
 {/if}

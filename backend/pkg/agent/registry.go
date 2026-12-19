@@ -9,7 +9,6 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/samber/mo"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
@@ -32,15 +31,16 @@ type (
 	}
 
 	AgentTunnelConfig struct {
-		Conn          TunnelConnection
-		Host          *AgentHostInfo
-		EnvironmentID string
-		SessionID     string
-		AgentInstance string
-		SecurityMode  string
-		RemoteAddr    string
-		Capabilities  []string
-		currentCA     bool
+		DedicatedListenerPort string
+		Conn                  TunnelConnection
+		Host                  *AgentHostInfo
+		EnvironmentID         string
+		SessionID             string
+		AgentInstance         string
+		SecurityMode          string
+		RemoteAddr            string
+		Capabilities          []string
+		currentCA             bool
 	}
 
 	WaitForActiveOptions struct {
@@ -78,22 +78,23 @@ func NewAgentTunnel(cfg AgentTunnelConfig) *AgentTunnel {
 		closed: make(chan struct{}),
 	}
 	return &AgentTunnel{
-		ConnectedAt:    now,
-		LastHeartbeat:  now,
-		Conn:           cfg.Conn,
-		HTTPClient:     newMuxHTTPClient(mux.dial, ProxyResponseHeaderTimeout),
-		deadlineClient: newMuxHTTPClient(mux.dial, 0),
-		done:           make(chan struct{}),
-		mux:            mux,
-		Host:           cfg.Host,
-		EnvironmentID:  cfg.EnvironmentID,
-		SessionID:      cmp.Or(cfg.SessionID, uuid.New().String()),
-		AgentInstance:  cfg.AgentInstance,
-		SecurityMode:   cfg.SecurityMode,
-		State:          "connected",
-		RemoteAddr:     cfg.RemoteAddr,
-		Capabilities:   cfg.Capabilities,
-		currentCA:      cfg.currentCA,
+		DedicatedListenerPort: cfg.DedicatedListenerPort,
+		ConnectedAt:           now,
+		LastHeartbeat:         now,
+		Conn:                  cfg.Conn,
+		HTTPClient:            newMuxHTTPClient(mux.dial, ProxyResponseHeaderTimeout),
+		deadlineClient:        newMuxHTTPClient(mux.dial, 0),
+		done:                  make(chan struct{}),
+		mux:                   mux,
+		Host:                  cfg.Host,
+		EnvironmentID:         cfg.EnvironmentID,
+		SessionID:             cmp.Or(cfg.SessionID, uuid.New().String()),
+		AgentInstance:         cfg.AgentInstance,
+		SecurityMode:          cfg.SecurityMode,
+		State:                 "connected",
+		RemoteAddr:            cfg.RemoteAddr,
+		Capabilities:          cfg.Capabilities,
+		currentCA:             cfg.currentCA,
 	}
 }
 
@@ -155,16 +156,16 @@ func NewTunnelRegistry() *TunnelRegistry {
 	}
 }
 
-func (r *TunnelRegistry) Active(envID string) mo.Option[*AgentTunnel] {
+func (r *TunnelRegistry) Active(envID string) kit.Option[*AgentTunnel] {
 	if tunnel, _ := r.Get(envID).Get(); tunnel != nil && tunnel.Conn != nil && !tunnel.Conn.IsClosed() {
-		return mo.Some(tunnel)
+		return kit.Some(tunnel)
 	}
-	return mo.None[*AgentTunnel]()
+	return kit.None[*AgentTunnel]()
 }
 
-func (r *TunnelRegistry) WaitForActive(ctx context.Context, envID string, opts WaitForActiveOptions) mo.Option[*AgentTunnel] {
+func (r *TunnelRegistry) WaitForActive(ctx context.Context, envID string, opts WaitForActiveOptions) kit.Option[*AgentTunnel] {
 	if tunnel, ok := r.Active(envID).Get(); ok && tunnel != opts.Except {
-		return mo.Some(tunnel)
+		return kit.Some(tunnel)
 	}
 	registered := make(chan struct{}, 1)
 	unsubscribe := r.registered.Subscribe(func(id string) {
@@ -181,30 +182,30 @@ func (r *TunnelRegistry) WaitForActive(ctx context.Context, envID string, opts W
 	defer cancel()
 	for {
 		if tunnel, ok := r.Active(envID).Get(); ok && tunnel != opts.Except {
-			return mo.Some(tunnel)
+			return kit.Some(tunnel)
 		}
 		select {
 		case <-waitCtx.Done():
-			return mo.None[*AgentTunnel]()
+			return kit.None[*AgentTunnel]()
 		case <-registered:
 		}
 	}
 }
 
-func (r *TunnelRegistry) Get(envID string) mo.Option[*AgentTunnel] {
+func (r *TunnelRegistry) Get(envID string) kit.Option[*AgentTunnel] {
 	tunnel, ok := r.tunnels.Get(envID)
-	return mo.TupleToOption(tunnel, ok)
+	return kit.TupleToOption(tunnel, ok)
 }
 
-func (r *TunnelRegistry) History(envID string) mo.Option[TunnelHistory] {
+func (r *TunnelRegistry) History(envID string) kit.Option[TunnelHistory] {
 	history, ok := r.history.Get(envID)
-	return mo.TupleToOption(history, ok)
+	return kit.TupleToOption(history, ok)
 }
 
-func (r *TunnelRegistry) RuntimeState(envID string) mo.Option[*TunnelRuntimeState] {
+func (r *TunnelRegistry) RuntimeState(envID string) kit.Option[*TunnelRuntimeState] {
 	tunnel, ok := r.Active(envID).Get()
 	if !ok {
-		return mo.None[*TunnelRuntimeState]()
+		return kit.None[*TunnelRuntimeState]()
 	}
 	meta := tunnel.MetadataSnapshot()
 	rtt := time.Duration(tunnel.mux.rtt.Load())
@@ -214,25 +215,26 @@ func (r *TunnelRegistry) RuntimeState(envID string) mo.Option[*TunnelRuntimeStat
 	if session := tunnel.mux.session.Load(); session != nil {
 		openStreams = session.NumStreams()
 	}
-	return mo.Some(&TunnelRuntimeState{
-		RoundTripTime: kit.Ternary(rtt > 0, &rtt, nil),
-		RTTMin:        kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMin.Load())), nil),
-		RTTAvg:        kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttSum.Load()/max(rttCount, 1))), nil),
-		RTTMax:        kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMax.Load())), nil),
-		OpenStreams:   openStreams,
-		BytesIn:       bytesIn,
-		BytesOut:      bytesOut,
-		StreamsOpened: tunnel.mux.opened.Load(),
-		Host:          meta.Host,
-		RemoteAddr:    meta.RemoteAddr,
-		Transport:     tunnel.Conn.Transport(),
-		ConnectedAt:   new(meta.ConnectedAt),
-		LastHeartbeat: new(meta.LastHeartbeat),
-		SessionID:     meta.SessionID,
-		AgentInstance: meta.AgentInstance,
-		SecurityMode:  meta.SecurityMode,
-		Capabilities:  meta.Capabilities,
-		State:         meta.State,
+	return kit.Some(&TunnelRuntimeState{ //exhaustruct:enforce
+		RoundTripTime:         kit.Ternary(rtt > 0, &rtt, nil),
+		RTTMin:                kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMin.Load())), nil),
+		RTTAvg:                kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttSum.Load()/max(rttCount, 1))), nil),
+		RTTMax:                kit.Ternary(rttCount > 0, new(time.Duration(tunnel.mux.rttMax.Load())), nil),
+		OpenStreams:           openStreams,
+		BytesIn:               bytesIn,
+		BytesOut:              bytesOut,
+		StreamsOpened:         tunnel.mux.opened.Load(),
+		Host:                  meta.Host,
+		RemoteAddr:            meta.RemoteAddr,
+		Transport:             tunnel.Conn.Transport(),
+		DedicatedListenerPort: tunnel.DedicatedListenerPort,
+		ConnectedAt:           new(meta.ConnectedAt),
+		LastHeartbeat:         new(meta.LastHeartbeat),
+		SessionID:             meta.SessionID,
+		AgentInstance:         meta.AgentInstance,
+		SecurityMode:          meta.SecurityMode,
+		Capabilities:          meta.Capabilities,
+		State:                 meta.State,
 	})
 }
 

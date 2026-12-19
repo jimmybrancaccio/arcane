@@ -9,10 +9,13 @@ type (
 		Key      string `json:"key"`
 		Value    string `json:"value"`
 		NoInject bool   `json:"noInject,omitzero"`
+		InMemory bool   `json:"inMemory,omitzero"`
 	}
 
 	EnvSummary struct {
 		Variables []EnvVariable `json:"variables"`
+		// Unavailable names secret providers whose values could not be loaded; deploys are refused while it is set.
+		Unavailable []string `json:"unavailable,omitempty" required:"false"`
 	}
 
 	GlobalVariable struct {
