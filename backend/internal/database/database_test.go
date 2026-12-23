@@ -443,7 +443,7 @@ func TestMigration102_CleansUpRBACPermissions(t *testing.T) {
 		return out
 	}
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 143))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 147))
 	checker := expanded("image-updates:check", "image-updates:apply")
 	assert.Equal(t, map[string][]string{
 		"r1": {"containers:list"},
@@ -930,10 +930,10 @@ func TestMigration116_AddsLdapUserColumns(t *testing.T) {
 	assert.Zero(t, schemaObjects())
 }
 
-func TestMigration143_SecretSourcesRoundTrip(t *testing.T) {
+func TestMigration147_SecretSourcesRoundTrip(t *testing.T) {
 	ctx := t.Context()
 	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-secret-sources.db")
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 143))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 147))
 	var count int
 	require.NoError(
 		t,
@@ -957,9 +957,14 @@ func TestMigration143_SecretSourcesRoundTrip(t *testing.T) {
 	`)
 	require.NoError(t, err)
 
-	// Simulate an upgraded fork that skipped the upstream changes at 118 and 129.
+	// Keep the secrets tables while restoring the migration history of patched v3.4.1.
+	_, err = rawDB.ExecContext(ctx, `DELETE FROM goose_db_version WHERE version_id = 147;`)
+	require.NoError(t, err)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 143))
+
+	// Simulate a fork that also skipped the upstream changes at 118 and 129.
 	_, err = rawDB.ExecContext(ctx, `
-		DELETE FROM goose_db_version WHERE version_id = 143;
+		DROP INDEX idx_users_lower_email;
 		DROP INDEX idx_api_keys_key_hash;
 		CREATE INDEX idx_api_keys_key_hash ON api_keys (key_hash);
 		ALTER TABLE gitops_syncs DROP COLUMN redeploy_policy;
@@ -980,7 +985,9 @@ func TestMigration143_SecretSourcesRoundTrip(t *testing.T) {
 	_, err = rawDB.ExecContext(ctx, "INSERT INTO roles (id, name, permissions) VALUES ('full', 'Full admin', ?), ('almost', 'Almost admin', ?)", string(upstreamJSON), string(almostJSON))
 	require.NoError(t, err)
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 143))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 147))
+	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_index_list('users') WHERE name = 'idx_users_lower_email'`).Scan(&count))
+	assert.Equal(t, 1, count)
 	for id, expected := range map[string][]string{"full": authz.AllPermissions(), "almost": almostPermissions} {
 		var raw string
 		var actual []string
@@ -1003,7 +1010,7 @@ func TestMigration143_SecretSourcesRoundTrip(t *testing.T) {
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT permissions FROM roles WHERE id = 'legacy'`).Scan(&permissions))
 	assert.JSONEq(t, `["projects:deploy","projects:jobs:run"]`, permissions)
 
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 142))
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 146))
 	require.NoError(
 		t,
 		rawDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('secret_sources', 'secret_bindings')").Scan(&count),
@@ -1574,6 +1581,8 @@ func TestInitialize_CreatesQueryPerformanceIndexes(t *testing.T) {
 		"idx_image_builds_environment_created_at",
 		"idx_image_builds_environment_status",
 		"idx_events_environment_timestamp",
+		"idx_events_environment_severity",
+		"idx_events_environment_type_timestamp",
 		"idx_image_updates_repository_tag",
 		"idx_vulnerability_scans_status_total_count",
 		"idx_vulnerability_ignores_env_created_at",
@@ -2197,17 +2206,9 @@ func TestMigration00134_HostTemperaturesUpDown(t *testing.T) {
 	assert.Zero(t, count)
 }
 
-func TestMigration00142_ActivityListOrderUpDown(t *testing.T) {
-	ctx := t.Context()
-	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-activity-list-order.db")
-	rawDB.SetMaxOpenConns(1)
-	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 142))
-
-	rows, err := rawDB.QueryContext(ctx, `EXPLAIN QUERY PLAN
-		SELECT * FROM activities WHERE environment_id = ?
-		ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END ASC,
-			COALESCE(ended_at, created_at) DESC, id DESC
-		LIMIT 50`, "0")
+func sqliteQueryPlan(t *testing.T, rawDB *stdsql.DB, query string, args ...any) string {
+	t.Helper()
+	rows, err := rawDB.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rows.Close()) }()
 	var steps []string
@@ -2218,7 +2219,91 @@ func TestMigration00142_ActivityListOrderUpDown(t *testing.T) {
 		steps = append(steps, detail)
 	}
 	require.NoError(t, rows.Err())
-	plan := strings.Join(steps, "\n")
+	return strings.Join(steps, "\n")
+}
+
+func TestMigration00146_VulnerabilityIgnoreMatchUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-vulnerability-ignores.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 146))
+
+	const match = `SELECT 1 FROM vulnerability_ignores
+		WHERE image_id = ? AND vulnerability_id = ? AND pkg_name = ? AND installed_version = ?`
+	plan := sqliteQueryPlan(t, rawDB, match, "image", "CVE-1", "pkg", "1")
+	assert.Contains(t, plan, "USING COVERING INDEX idx_vulnerability_ignores_image (image_id=? AND vulnerability_id=? AND pkg_name=? AND installed_version=?)")
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 145))
+	plan = sqliteQueryPlan(t, rawDB, match, "image", "CVE-1", "pkg", "1")
+	assert.Contains(t, plan, "USING INDEX idx_vulnerability_ignores_image (image_id=?)")
+}
+
+func TestMigration00145_EventsEnvironmentTypeTimestampUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-recent-events.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 145))
+
+	plan := sqliteQueryPlan(t, rawDB, `SELECT * FROM (
+		SELECT * FROM events WHERE type = ? UNION ALL SELECT * FROM events WHERE type = ?
+	) AS events WHERE environment_id = ? ORDER BY timestamp DESC, events.id ASC LIMIT 51`, "container.oom", "container.die", "0")
+	assert.Contains(t, plan, "MERGE (UNION ALL)")
+	assert.Equal(t, 2, strings.Count(plan, "USING INDEX idx_events_environment_type_timestamp"))
+	assert.NotContains(t, plan, "TEMP B-TREE")
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 144))
+	const countIndex = `SELECT COUNT(*) FROM pragma_index_list('events') WHERE name = 'idx_events_environment_type_timestamp'`
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, countIndex).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00144_EventsEnvironmentSeverityUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-events-environment-severity.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 144))
+
+	plan := sqliteQueryPlan(t, rawDB, `SELECT severity, COUNT(*) AS count FROM events
+		WHERE environment_id = ? GROUP BY severity`, "0")
+	assert.Contains(t, plan, "USING COVERING INDEX idx_events_environment_severity")
+	assert.NotContains(t, plan, "TEMP B-TREE")
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 143))
+	const countIndex = `SELECT COUNT(*) FROM pragma_index_list('events') WHERE name = 'idx_events_environment_severity'`
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, countIndex).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00143_UsersLowerEmailUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-users-lower-email.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 143))
+
+	plan := sqliteQueryPlan(t, rawDB, `SELECT id FROM users
+		WHERE id <> ? AND (username = ? OR LOWER(email) = LOWER(?)) LIMIT 1`, "", "alice", "Alice@example.com")
+	assert.Contains(t, plan, "idx_users_lower_email")
+	assert.NotContains(t, plan, "SCAN users")
+
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{AllowDowngrade: true}, 142))
+	const countIndex = `SELECT COUNT(*) FROM pragma_index_list('users') WHERE name = 'idx_users_lower_email'`
+	var count int
+	require.NoError(t, rawDB.QueryRowContext(ctx, countIndex).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestMigration00142_ActivityListOrderUpDown(t *testing.T) {
+	ctx := t.Context()
+	rawDB, _ := newSQLiteSQLDB(t, t.TempDir(), "arcane-activity-list-order.db")
+	rawDB.SetMaxOpenConns(1)
+	require.NoError(t, migrateDatabase(ctx, rawDB, dbProviderSQLite, MigrationOptions{}, 142))
+
+	plan := sqliteQueryPlan(t, rawDB, `SELECT * FROM activities WHERE environment_id = ?
+		ORDER BY CASE WHEN status IN ('queued', 'running') THEN 0 ELSE 1 END ASC,
+			COALESCE(ended_at, created_at) DESC, id DESC
+		LIMIT 50`, "0")
 	assert.Contains(t, plan, "USING INDEX idx_activities_environment_list_order")
 	assert.NotContains(t, plan, "TEMP B-TREE")
 
