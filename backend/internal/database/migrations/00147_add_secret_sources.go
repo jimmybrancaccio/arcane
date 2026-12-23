@@ -9,7 +9,7 @@ import (
 
 const (
 	// Fork databases recorded version 118 before the upstream schema hardening.
-	v143PostgresRepair = `
+	v147PostgresRepair = `
 DO $$
 BEGIN
     IF EXISTS (
@@ -25,11 +25,11 @@ $$;
 
 	legacySecretSchema     = "EXISTS (SELECT 1 FROM legacy_secret_schema)"
 	dropLegacySecretSchema = "DROP TABLE legacy_secret_schema;"
-	v143SQLiteDetect       = `CREATE TEMP TABLE legacy_secret_schema AS SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources';
+	v147SQLiteDetect       = `CREATE TEMP TABLE legacy_secret_schema AS SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'secret_sources';
 `
-	v143PostgresDetect = `CREATE TEMP TABLE legacy_secret_schema AS SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'secret_sources';
+	v147PostgresDetect = `CREATE TEMP TABLE legacy_secret_schema AS SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename = 'secret_sources';
 `
-	v143Up = `
+	v147Up = `
 CREATE TABLE IF NOT EXISTS secret_sources (
  id TEXT PRIMARY KEY, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP,
  name TEXT NOT NULL UNIQUE, settings TEXT NOT NULL, credential TEXT NOT NULL,
@@ -51,7 +51,7 @@ CREATE INDEX IF NOT EXISTS idx_secret_bindings_environment_id ON secret_bindings
 CREATE INDEX IF NOT EXISTS idx_secret_bindings_owner ON secret_bindings(environment_id, owner_kind, owner_id);
 CREATE INDEX IF NOT EXISTS idx_secret_bindings_cluster ON secret_bindings(cluster_id, owner_kind, owner_id);
 `
-	v143SQLitePermissions = `
+	v147SQLitePermissions = `
 CREATE TEMP TABLE prior_permissions(permission TEXT PRIMARY KEY);
 INSERT INTO prior_permissions SELECT value FROM json_each('` + v135PriorPermissions + `')
 UNION SELECT value FROM json_each('` + v135ProviderPermissions + `');
@@ -83,7 +83,7 @@ GROUP BY source.api_key_id, source.environment_id;
 DROP TABLE prior_permissions;
 DROP TABLE source_permissions;
 `
-	v143PostgresPermissions = `
+	v147PostgresPermissions = `
 CREATE TEMP TABLE prior_permissions(permission TEXT PRIMARY KEY);
 INSERT INTO prior_permissions SELECT value FROM jsonb_array_elements_text('` + v135PriorPermissions + `'::jsonb)
 UNION SELECT value FROM jsonb_array_elements_text('` + v135ProviderPermissions + `'::jsonb);
@@ -113,26 +113,26 @@ GROUP BY source.api_key_id, source.environment_id;
 DROP TABLE prior_permissions;
 DROP TABLE source_permissions;
 `
-	v143SQLitePermissionsDown = `UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT LIKE 'secret-sources:%');
+	v147SQLitePermissionsDown = `UPDATE roles SET permissions = (SELECT json_group_array(value) FROM json_each(roles.permissions) WHERE value NOT LIKE 'secret-sources:%');
 DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
-	v143PostgresPermissionsDown = `UPDATE roles SET permissions = permissions - 'secret-sources:read' - 'secret-sources:manage' - 'secret-sources:use';
+	v147PostgresPermissionsDown = `UPDATE roles SET permissions = permissions - 'secret-sources:read' - 'secret-sources:manage' - 'secret-sources:use';
 DELETE FROM api_key_permissions WHERE permission LIKE 'secret-sources:%';`
-	v143Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
+	v147Down = `DROP TABLE secret_bindings; DROP TABLE secret_sources;`
 
-	v143SQLiteHasRedeployPolicy   = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy')`
-	v143PostgresHasRedeployPolicy = `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+	v147SQLiteHasRedeployPolicy   = `SELECT EXISTS (SELECT 1 FROM pragma_table_info('gitops_syncs') WHERE name = 'redeploy_policy')`
+	v147PostgresHasRedeployPolicy = `SELECT EXISTS (SELECT 1 FROM information_schema.columns
  WHERE table_schema = current_schema() AND table_name = 'gitops_syncs' AND column_name = 'redeploy_policy')`
 )
 
 func init() {
-	goose.AddMigrationContext(upSecretSources, run(v143SQLitePermissionsDown+v143Down, v143PostgresPermissionsDown+v143Down))
+	goose.AddMigrationContext(upSecretSources, run(v147SQLitePermissionsDown+v147Down, v147PostgresPermissionsDown+v147Down))
 }
 
 func upSecretSources(ctx context.Context, tx *sql.Tx) error {
 	// The patched v3.2.1 used version 129 for secrets before upstream added the redeploy policy.
-	query := v143SQLiteHasRedeployPolicy
+	query := v147SQLiteHasRedeployPolicy
 	if Dialect == goose.DialectPostgres {
-		query = v143PostgresHasRedeployPolicy
+		query = v147PostgresHasRedeployPolicy
 	}
 	var hasRedeployPolicy bool
 	if err := tx.QueryRowContext(ctx, query).Scan(&hasRedeployPolicy); err != nil {
@@ -144,9 +144,10 @@ func upSecretSources(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 
+	// Patched v3.4.1 recorded version 143 before upstream added the email index.
 	// Fork databases that used version 117 for secrets still need the upstream job grants.
 	return run(
-		v118SQLiteUp+v143SQLiteDetect+v143Up+v143SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
-		v143PostgresRepair+v143PostgresDetect+v143Up+v143PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+		v143Up+v118SQLiteUp+v147SQLiteDetect+v147Up+v147SQLitePermissions+v117SQLiteGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
+		v143Up+v147PostgresRepair+v147PostgresDetect+v147Up+v147PostgresPermissions+v117PostgresGrantJobsRunIf("WHERE "+legacySecretSchema+" AND ")+dropLegacySecretSchema,
 	)(ctx, tx)
 }

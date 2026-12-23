@@ -2944,7 +2944,17 @@ func TestProjectService_RecoverStuckProjectStatuses(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, settingsService.UpdateSetting(ctx, "projectsDirectory", projectsDir))
 
-			server := configureProjectRuntimeDocker(t, tt.containers)
+			var inventoryReads atomic.Int32
+			handler := projectRuntimeDockerHandler(tt.containers)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Compose also lists containers with project filters.
+				if strings.HasSuffix(r.URL.Path, "/containers/json") && r.URL.Query().Get("filters") == "" {
+					inventoryReads.Add(1)
+				}
+				handler(w, r)
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("DOCKER_HOST", dockerHostFromProjectRuntimeServerURL(t, server.URL))
 			svc := NewProjectService(ProjectServiceParams{
 				Secrets:         testSecretRuntime{},
 				DB:              db,
@@ -2971,10 +2981,13 @@ func TestProjectService_RecoverStuckProjectStatuses(t *testing.T) {
 			require.NoError(t, db.Create(project).Error)
 
 			require.NoError(t, svc.RecoverStuckProjectStatuses(ctx))
+			assert.Equal(t, int32(1), inventoryReads.Load())
 
 			var fromDB Project
 			require.NoError(t, db.First(&fromDB, "id = ?", project.ID).Error)
 			assert.Equal(t, tt.want, fromDB.Status)
+			assert.Equal(t, 1, fromDB.ServiceCount)
+			assert.Equal(t, len(tt.containers), fromDB.RunningCount)
 		})
 	}
 }
@@ -7515,7 +7528,13 @@ func projectUpdatePreviewDirs(t *testing.T, projectsDir string) []string {
 func newProjectRuntimeDockerServer(t *testing.T, containers []mobyContainer.Summary) *httptest.Server {
 	t.Helper()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(projectRuntimeDockerHandler(containers))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func projectRuntimeDockerHandler(containers []mobyContainer.Summary) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/_ping"):
 			_, _ = io.WriteString(w, "OK")
@@ -7549,9 +7568,7 @@ func newProjectRuntimeDockerServer(t *testing.T, containers []mobyContainer.Summ
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	}
 }
 
 func dockerHostFromProjectRuntimeServerURL(t *testing.T, serverURL string) string {
@@ -9741,7 +9758,10 @@ func TestUpdateProjectServiceImagesPersistsBeforeDeploymentAndRetries(t *testing
 	source := "# keep\n\nservices:\n  app:\n    image: app:${VERSION}\n\n  worker:\n    image: app:${VERSION}\n"
 	require.NoError(t, os.WriteFile(filepath.Join(projectPath, "compose.yaml"), []byte(source), 0o600))
 	require.NoError(t, os.Chmod(filepath.Join(projectPath, "compose.yaml"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(projectPath, ".env"), []byte("VERSION=1.2.0\n"), 0o600))
+	projects.SetRuntimeGlobalEnv([]types.EnvVariable{{Key: "DB_PASSWORD", Value: "secret", NoInject: true, InMemory: true}}, nil)
+	t.Cleanup(func() { projects.SetRuntimeGlobalEnv(nil, nil) })
+	const password = "PASSWORD=${DB_PASSWORD:?required}\n"
+	require.NoError(t, os.WriteFile(filepath.Join(projectPath, ".env"), []byte(password+"VERSION=1.2.0\n"), 0o600))
 	proj := &Project{ID: "image-tags", Name: "image-tags", Path: projectPath, Status: ProjectStatusRunning}
 	require.NoError(t, db.Create(proj).Error)
 	deploymentError := errors.New("deployment failed after source persistence")
@@ -9803,7 +9823,7 @@ func TestUpdateProjectServiceImagesPersistsBeforeDeploymentAndRetries(t *testing
 	}
 	env, err := os.ReadFile(filepath.Join(projectPath, ".env"))
 	require.NoError(t, err)
-	require.Equal(t, "VERSION=1.3.0\n", string(env))
+	require.Equal(t, password+"VERSION=1.3.0\n", string(env))
 	entries, _, err := service.ListProjectRevisions(ctx, proj.ID, pagination.QueryParams{})
 	require.NoError(t, err)
 	require.Empty(t, entries, "changing only .env must not snapshot Compose")
