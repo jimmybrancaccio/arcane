@@ -22,7 +22,10 @@ type (
 
 func projectSecretEnvironment(ctx context.Context) projects.EnvMap {
 	result, _ := ctx.Value(secretExecutionKey{}).(shared.SecretResolution)
-	return result.Environment
+	values := make(projects.EnvMap, len(result.Environment)+len(result.ComposeVariables))
+	maps.Copy(values, result.Environment)
+	maps.Copy(values, result.ComposeVariables)
+	return values
 }
 
 func applyProjectSecrets(ctx context.Context, model *composeTypes.Project) {
@@ -30,6 +33,7 @@ func applyProjectSecrets(ctx context.Context, model *composeTypes.Project) {
 	if !ok || len(resolved.Hashes) == 0 {
 		return
 	}
+	mask := redact.NewRedactor(resolved.ComposeVariables)
 	for name, service := range model.Services {
 		values := make(map[string]string)
 		maps.Copy(values, resolved.Environment)
@@ -39,9 +43,15 @@ func applyProjectSecrets(ctx context.Context, model *composeTypes.Project) {
 		for key, value := range values {
 			env[key] = new(value)
 		}
+		secretKeys := make(map[string]struct{}, len(values))
+		for key, value := range env {
+			if _, injected := values[key]; injected || (value != nil && mask.String(*value) != *value) {
+				secretKeys[key] = struct{}{}
+			}
+		}
 		labels := make(composeTypes.Labels)
 		maps.Copy(labels, service.Labels)
-		encoded, _ := json.Marshal(slices.Sorted(maps.Keys(values)))
+		encoded, _ := json.Marshal(slices.Sorted(maps.Keys(secretKeys)))
 		labels["getarcane.app/secret-keys"] = string(encoded)
 		service.Environment = env
 		service.Labels = labels
@@ -56,8 +66,11 @@ func (s *ProjectService) beginSecretDeployment(ctx context.Context, projectID st
 		return ctx, nil, err
 	}
 	ctx = context.WithValue(ctx, secretExecutionKey{}, result)
-	values := make(map[string]string)
+	values := make(map[string]string, len(result.Environment)+len(result.ComposeVariables))
 	maps.Copy(values, result.Environment)
+	for key, value := range result.ComposeVariables {
+		values["/"+key] = value
+	}
 	for service, environment := range result.ServiceEnvironment {
 		for key, value := range environment {
 			values[service+"/"+key] = value

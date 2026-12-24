@@ -12,6 +12,7 @@ func TestBindingDeliveryMappings(t *testing.T) {
 	binding := Binding{Required: true, Mappings: []types.SecretMapping{
 		{Key: "PASSWORD", Name: "database-password", Delivery: "file", Service: "database"},
 		{Key: "TOKEN", Name: "API_TOKEN", Delivery: "environment", Service: "api"},
+		{Key: "TOKEN", Name: "BROWSERLESS_TOKEN", Delivery: "compose"},
 	}}
 	result, err := mappedValues(binding, map[string]string{"PASSWORD": "password-value", "TOKEN": "token-value"})
 	require.NoError(t, err)
@@ -19,6 +20,7 @@ func TestBindingDeliveryMappings(t *testing.T) {
 	require.Equal(t, uint32(0o400), result.Files[0].Mode)
 	require.Equal(t, "database", result.Files[0].Service)
 	require.Equal(t, "token-value", result.ServiceEnvironment["api"]["API_TOKEN"])
+	require.Equal(t, map[string]string{"BROWSERLESS_TOKEN": "token-value"}, result.ComposeVariables)
 	version := result.Files[0].Version
 	require.NotEmpty(t, version)
 	unchanged, err := mappedValues(binding, map[string]string{"PASSWORD": "password-value", "TOKEN": "changed-token"})

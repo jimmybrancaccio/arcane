@@ -58,7 +58,7 @@ type (
 	SecretMapping struct {
 		Key      string `json:"key" minLength:"1"`
 		Name     string `json:"name" minLength:"1"`
-		Delivery string `json:"delivery" enum:"environment,file"`
+		Delivery string `json:"delivery" enum:"environment,compose,file"`
 		Service  string `json:"service,omitempty"`
 		UID      string `json:"uid,omitempty"`
 		GID      string `json:"gid,omitempty"`
@@ -102,6 +102,7 @@ type (
 	// SecretResolution is private execution data. Never embed it in activity or public response types.
 	SecretResolution struct {
 		Environment        map[string]string            `json:"environment"`
+		ComposeVariables   map[string]string            `json:"composeVariables,omitempty"`
 		ServiceEnvironment map[string]map[string]string `json:"serviceEnvironment"`
 		Hashes             map[string]string            `json:"hashes"`
 		Owner              SecretOwner                  `json:"owner"`

@@ -39,7 +39,7 @@ export interface SecretOwner {
 export interface SecretMapping {
 	key: string;
 	name: string;
-	delivery: 'environment' | 'file';
+	delivery: 'environment' | 'compose' | 'file';
 	service?: string;
 	uid?: string;
 	gid?: string;

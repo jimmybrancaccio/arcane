@@ -15,7 +15,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 // Inspect raw YAML so required interpolation never needs secret values.
-export function suggestSecretMappings(contents: string[], keys: string[]): SecretMappingSuggestions {
+export function suggestSecretMappings(
+	contents: string[],
+	keys: string[],
+	ownerKind: 'project' | 'stack' = 'stack'
+): SecretMappingSuggestions {
 	const services = new Map<string, Map<string, unknown>>();
 	let hasExternalInputs = false;
 	let status: SecretMappingSuggestions['status'] = 'missing';
@@ -58,6 +62,7 @@ export function suggestSecretMappings(contents: string[], keys: string[]): Secre
 	}
 	const available = new Set(keys);
 	const mappings: SecretMapping[] = [];
+	const composeVariables = new Set<string>();
 	for (const service of [...services.keys()].sort()) {
 		for (const [name, value] of [...services.get(service)!.entries()].sort(([a], [b]) => a.localeCompare(b))) {
 			if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
@@ -67,6 +72,13 @@ export function suggestSecretMappings(contents: string[], keys: string[]): Secre
 				const reference = value.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(?::?[-?])[^${}]*)?\}|([A-Za-z_][A-Za-z0-9_]*))$/);
 				if (!reference) continue;
 				key = reference[1] ?? reference[2]!;
+				if (ownerKind === 'project') {
+					if (available.has(key) && !composeVariables.has(key)) {
+						mappings.push({ key, name: key, delivery: 'compose' });
+						composeVariables.add(key);
+					}
+					continue;
+				}
 			}
 			if (available.has(key)) mappings.push({ key, name, service, delivery: 'environment' });
 		}
