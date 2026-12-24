@@ -5464,5 +5464,7 @@
   "tools_image_version": "Tools Image Version",
   "tools_image_version_description": "Choose a specific release or follow the latest tag. Older releases may not support all features.",
   "always_pull_tools_image": "Always Pull Tools Image",
-  "always_pull_tools_image_description": "Pull the selected tag before use. When off, Arcane reuses the local image and only pulls it if missing."
+  "always_pull_tools_image_description": "Pull the selected tag before use. When off, Arcane reuses the local image and only pulls it if missing.",
+  "compose_variable": "Compose variable",
+  "compose_variable_mapping_description": "For Compose interpolation, enter the referenced variable name. For a direct environment mapping, enter the variable name the container receives."
 }

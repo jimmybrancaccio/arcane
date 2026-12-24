@@ -247,7 +247,9 @@
 					newProjectTags,
 					destination,
 					directory,
-					pendingSecrets?.mappings.filter((mapping) => mapping.delivery === 'environment').map((mapping) => mapping.name) ?? []
+					pendingSecrets?.mappings
+						.filter((mapping) => mapping.delivery === 'environment' || mapping.delivery === 'compose')
+						.map((mapping) => mapping.name) ?? []
 				),
 			failureMessage: (name) => m.common_create_failed({ resource: `${m.resource_project()} "${name}"` }),
 			onSuccess: async (project, { name }) => {

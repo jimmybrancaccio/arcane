@@ -78,9 +78,14 @@
 		return unsavedMappings || Boolean(bindings.data?.length);
 	});
 	const composeWorkload = $derived(owner.kind === 'project' || owner.kind === 'stack');
-	const suggestions = $derived(suggestSecretMappings(composeContents, keys));
+	const suggestions = $derived(suggestSecretMappings(composeContents, keys, owner.kind === 'project' ? 'project' : 'stack'));
 	const unmatchedKeys = $derived(keys.filter((key) => !mappings.some((mapping) => mapping.key === key)));
 	const nativeSupported = $derived(owner.kind === 'stack' || owner.kind === 'service');
+	const deliveryOptions = $derived([
+		{ value: 'environment', label: m.environment_variable() },
+		...(owner.kind === 'project' ? [{ value: 'compose', label: m.compose_variable() }] : []),
+		...(nativeSupported ? [{ value: 'file', label: m.native_secret_file() }] : [])
+	]);
 	const prefix = $derived(`infisical-${owner.kind}-${owner.id}`);
 
 	function selectSource(id: string) {
@@ -144,7 +149,11 @@
 				manualKey = keys[0] ?? '';
 				if (!editingId) {
 					if (composeWorkload) {
-						mappings = suggestSecretMappings(composeContents, result.keys).mappings;
+						mappings = suggestSecretMappings(
+							composeContents,
+							result.keys,
+							owner.kind === 'project' ? 'project' : 'stack'
+						).mappings;
 						reviewedSuggestions = true;
 					} else mappings = keys.map((key) => ({ key, name: key, delivery: 'environment' }));
 				}
@@ -269,7 +278,11 @@
 							</p>
 							<p class="text-sm text-muted-foreground">
 								{binding.mappings
-									.map((mapping) => `${mapping.key} → ${mapping.name} (${mapping.service || m.all_services()})`)
+									.map((mapping) => {
+										const destination =
+											mapping.delivery === 'compose' ? m.compose_variable() : mapping.service || m.all_services();
+										return `${mapping.key} → ${mapping.name} (${destination})`;
+									})
 									.join(', ')}
 							</p>
 							<p class="text-sm">
@@ -376,6 +389,9 @@
 						{m.suggest_secret_mappings()}
 					</Button>
 					<p class="text-sm text-muted-foreground">{m.review_secret_mapping_suggestions()}</p>
+					{#if owner.kind === 'project'}<p class="text-sm text-muted-foreground">
+							{m.compose_variable_mapping_description()}
+						</p>{/if}
 					{#if suggestions.status === 'missing'}<p role="status">
 							{m.secret_mapping_source_missing()}
 						</p>{:else if suggestions.status === 'invalid'}<p role="alert" class="text-destructive">
@@ -387,27 +403,32 @@
 							{m.unmapped_secret_keys()}: <span class="font-mono">{unmatchedKeys.join(', ')}</span>
 						</p>{/if}
 				{/if}
-				{#each mappings as mapping, index (`${mapping.key}-${index}`)}
+				{#each mappings as mapping, index (mapping)}
 					<div class="grid items-center gap-3 rounded-xl border p-3 sm:grid-cols-4">
-						<span class="truncate font-mono text-sm">{mapping.key}</span>
-						<Input aria-label={m.destination_name()} bind:value={mapping.name} />
+						<SelectWithLabel
+							id={`${prefix}-key-${index}`}
+							label={m.secret_keys()}
+							hideLabel
+							bind:value={mapping.key}
+							options={[...new Set([mapping.key, ...keys])].map((key) => ({ value: key, label: key }))}
+						/>
+						<Input aria-label={m.destination_name()} placeholder={m.destination_name()} bind:value={mapping.name} />
 						<SelectWithLabel
 							id={`${prefix}-delivery-${index}`}
 							label={m.secret_delivery()}
 							hideLabel
 							value={mapping.delivery}
 							onValueChange={(value) => {
-								mapping.delivery = value as 'environment' | 'file';
+								mapping.delivery = value as SecretMapping['delivery'];
+								if (mapping.delivery === 'compose') delete mapping.service;
 							}}
-							options={nativeSupported
-								? [
-										{ value: 'environment', label: m.environment_variable() },
-										{ value: 'file', label: m.native_secret_file() }
-									]
-								: [{ value: 'environment', label: m.environment_variable() }]}
+							options={deliveryOptions}
 						/>
 						<div class="flex gap-2">
-							<Input aria-label={m.service_name_optional()} placeholder={m.all_services()} bind:value={mapping.service} /><Button
+							{#if mapping.delivery !== 'compose'}
+								<Input aria-label={m.service_name_optional()} placeholder={m.all_services()} bind:value={mapping.service} />
+							{/if}
+							<Button
 								variant="ghost"
 								onclick={() => {
 									mappings = mappings.filter((_, i) => i !== index);
@@ -436,7 +457,7 @@
 					</div>
 				{/each}
 				{#if keys.length}
-					<div class="grid items-end gap-3 rounded-xl border p-3 sm:grid-cols-3">
+					<div class="flex flex-wrap items-end gap-3 rounded-xl border p-3">
 						<SelectWithLabel
 							id={`${prefix}-manual-key`}
 							label={m.secret_keys()}
@@ -446,7 +467,7 @@
 							}}
 							options={keys.map((key) => ({ value: key, label: key }))}
 						/>
-						{#if suggestions.services.length && composeWorkload}
+						{#if owner.kind === 'stack' && suggestions.services.length}
 							<SelectWithLabel
 								id={`${prefix}-manual-service`}
 								label={m.recipient_service()}
@@ -456,17 +477,18 @@
 								}}
 								options={suggestions.services.map((service) => ({ value: service, label: service }))}
 							/>
-						{:else}
+						{:else if owner.kind !== 'project'}
 							<Input aria-label={m.service_name_optional()} placeholder={m.service_name_optional()} bind:value={manualService} />
 						{/if}
 						<Button
 							variant="outline"
-							disabled={busy || !manualKey || (composeWorkload && !manualService.trim())}
+							disabled={busy || stalePreview || !manualKey || (owner.kind === 'stack' && !manualService.trim())}
 							onclick={() => {
-								mappings = [
-									...mappings,
-									{ key: manualKey, name: manualKey, delivery: 'environment', service: manualService.trim() }
-								];
+								const mapping: SecretMapping =
+									owner.kind === 'project'
+										? { key: manualKey, name: manualKey, delivery: 'compose' }
+										: { key: manualKey, name: manualKey, delivery: 'environment', service: manualService.trim() };
+								mappings = [...mappings, mapping];
 							}}
 						>
 							{m.add_secret_mapping()}

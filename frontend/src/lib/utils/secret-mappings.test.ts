@@ -33,6 +33,16 @@ services:
 	]);
 	assert.deepEqual(result.unmatchedKeys, ['UNUSED']);
 	assert.ok(result.mappings.every((mapping) => Boolean(mapping.service)));
+
+	const project = suggestSecretMappings(
+		[
+			'services: {browserless: {environment: {TOKEN: "${BROWSERLESS_TOKEN:?required}", SECOND_TOKEN: "$BROWSERLESS_TOKEN"}}, cache: {image: redis}}'
+		],
+		['BROWSERLESS_TOKEN', 'TOKEN', 'OTHER_KEY'],
+		'project'
+	);
+	assert.deepEqual(project.mappings, [{ key: 'BROWSERLESS_TOKEN', name: 'BROWSERLESS_TOKEN', delivery: 'compose' }]);
+	assert.deepEqual(project.unmatchedKeys, ['OTHER_KEY', 'TOKEN']);
 });
 
 test('resolves YAML environment anchors and merges overrides by destination', () => {

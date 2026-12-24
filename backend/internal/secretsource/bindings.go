@@ -80,9 +80,12 @@ func validateBinding(req types.SecretBindingWrite) error {
 			return errors.New("each mapping needs a secret key and destination")
 		}
 		switch m.Delivery {
-		case "environment":
+		case "environment", "compose":
 			if !envKey.MatchString(m.Name) {
 				return errors.New("invalid environment variable name")
+			}
+			if m.Delivery == "compose" && (req.Owner.Kind != "project" || m.Service != "") {
+				return errors.New("variable interpolation requires a Compose project without a service target")
 			}
 		case "file":
 			if req.Owner.Kind != "stack" && req.Owner.Kind != "service" {
@@ -102,7 +105,7 @@ func validateBinding(req types.SecretBindingWrite) error {
 				return errors.New("invalid secret file mode")
 			}
 		default:
-			return errors.New("delivery must be environment or file")
+			return errors.New("delivery must be environment, compose, or file")
 		}
 		key := m.Service + "/" + m.Delivery + "/" + m.Name
 		if seen[key] {
@@ -177,7 +180,11 @@ func hashValues(salt string, values map[string]string) string {
 }
 
 func mappedValues(binding Binding, values map[string]string) (types.SecretResolution, error) {
-	result := types.SecretResolution{Environment: make(map[string]string), ServiceEnvironment: make(map[string]map[string]string)}
+	result := types.SecretResolution{
+		Environment:        make(map[string]string),
+		ComposeVariables:   make(map[string]string),
+		ServiceEnvironment: make(map[string]map[string]string),
+	}
 	if len(binding.Mappings) == 0 {
 		for key, value := range values {
 			if envKey.MatchString(key) {
@@ -192,6 +199,10 @@ func mappedValues(binding Binding, values map[string]string) (types.SecretResolu
 			if binding.Required {
 				return types.SecretResolution{}, fmt.Errorf("required key %q is missing", mapping.Key)
 			}
+			continue
+		}
+		if mapping.Delivery == "compose" {
+			result.ComposeVariables[mapping.Name] = value
 			continue
 		}
 		if mapping.Delivery == "environment" {
@@ -227,13 +238,19 @@ func (s *Service) resolve(ctx context.Context, environmentID string, owner types
 	if err := s.ownerQuery(ctx, environmentID, owner).Where("enabled = ?", true).Order("position, created_at, id").Find(&bindings).Error; err != nil {
 		return types.SecretResolution{}, err
 	}
-	result := types.SecretResolution{Owner: owner, Environment: make(map[string]string), ServiceEnvironment: make(map[string]map[string]string), Hashes: make(map[string]string)}
+	result := types.SecretResolution{
+		Owner:              owner,
+		Environment:        make(map[string]string),
+		ComposeVariables:   make(map[string]string),
+		ServiceEnvironment: make(map[string]map[string]string),
+		Hashes:             make(map[string]string),
+	}
 	files := make(map[string]bool)
 	for _, binding := range bindings {
 		values, fetchErr := s.Fetch(ctx, binding.SourceID, binding.Target)
 		resolved, mapErr := mappedValues(binding, values)
 		fetchErr = errors.Join(fetchErr, mapErr)
-		if fetchErr == nil && binding.Required && len(resolved.Environment)+len(resolved.ServiceEnvironment)+len(resolved.Files) == 0 {
+		if fetchErr == nil && binding.Required && len(resolved.Environment)+len(resolved.ComposeVariables)+len(resolved.ServiceEnvironment)+len(resolved.Files) == 0 {
 			fetchErr = errors.New("required binding returned no usable secrets")
 		}
 		status := map[string]any{"checked_at": time.Now(), "last_error": ""}
@@ -262,25 +279,7 @@ func (s *Service) resolve(ctx context.Context, environmentID string, owner types
 			return types.SecretResolution{}, err
 		}
 		result.Hashes[binding.ID] = hash
-		earlierGlobal := maps.Clone(result.Environment)
-		for key, value := range resolved.Environment {
-			if _, exists := result.Environment[key]; !exists {
-				result.Environment[key] = value
-			}
-		}
-		for service, values := range resolved.ServiceEnvironment {
-			if result.ServiceEnvironment[service] == nil {
-				result.ServiceEnvironment[service] = make(map[string]string)
-			}
-			for key, value := range values {
-				if _, earlier := earlierGlobal[key]; earlier {
-					continue
-				}
-				if _, exists := result.ServiceEnvironment[service][key]; !exists {
-					result.ServiceEnvironment[service][key] = value
-				}
-			}
-		}
+		mergeResolvedEnvironment(result, resolved)
 		for _, file := range resolved.Files {
 			key := file.Service + "/" + file.Name
 			if !files[key] {
@@ -290,6 +289,33 @@ func (s *Service) resolve(ctx context.Context, environmentID string, owner types
 		}
 	}
 	return result, nil
+}
+
+func mergeResolvedEnvironment(result, resolved types.SecretResolution) {
+	for key, value := range resolved.ComposeVariables {
+		if _, exists := result.ComposeVariables[key]; !exists {
+			result.ComposeVariables[key] = value
+		}
+	}
+	earlierGlobal := maps.Clone(result.Environment)
+	for key, value := range resolved.Environment {
+		if _, exists := result.Environment[key]; !exists {
+			result.Environment[key] = value
+		}
+	}
+	for service, values := range resolved.ServiceEnvironment {
+		if result.ServiceEnvironment[service] == nil {
+			result.ServiceEnvironment[service] = make(map[string]string)
+		}
+		for key, value := range values {
+			if _, earlier := earlierGlobal[key]; earlier {
+				continue
+			}
+			if _, exists := result.ServiceEnvironment[service][key]; !exists {
+				result.ServiceEnvironment[service][key] = value
+			}
+		}
+	}
 }
 
 func (s *Service) ResolveSecrets(ctx context.Context, owner types.SecretOwner) (types.SecretResolution, error) {
@@ -356,6 +382,9 @@ func hashResolution(salt string, resolved types.SecretResolution) string {
 	for key, value := range resolved.Environment {
 		effective["environment/"+key] = value
 	}
+	for key, value := range resolved.ComposeVariables {
+		effective["compose/"+key] = value
+	}
 	for service, environment := range resolved.ServiceEnvironment {
 		for key, value := range environment {
 			effective["environment/"+service+"/"+key] = value
@@ -383,7 +412,7 @@ func (s *Service) SecretVariableNames(ctx context.Context, owner types.SecretOwn
 			continue
 		}
 		for _, mapping := range binding.Mappings {
-			if mapping.Delivery == "environment" {
+			if mapping.Delivery == "environment" || mapping.Delivery == "compose" {
 				keys[mapping.Name] = true
 			}
 		}
