@@ -17,6 +17,7 @@ import (
 	kit "kit.getarcane.app"
 
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
+	"getarcane.dev/arcane/v3/pkg/redact"
 	"getarcane.dev/types/v3"
 )
 
@@ -56,7 +57,15 @@ func (s *SwarmService) prepareSecretSpec(ctx context.Context, spec mobySwarm.Ser
 	}
 	labels := make(map[string]string)
 	maps.Copy(labels, container.Labels)
-	encodedKeys, _ := json.Marshal(slices.Sorted(maps.Keys(values)))
+	secretKeys := make(map[string]struct{}, len(values))
+	mask := redact.NewRedactor(resolved.ComposeVariables)
+	for _, entry := range container.Env {
+		key, value, _ := strings.Cut(entry, "=")
+		if _, injected := values[key]; injected || mask.String(value) != value {
+			secretKeys[key] = struct{}{}
+		}
+	}
+	encodedKeys, _ := json.Marshal(slices.Sorted(maps.Keys(secretKeys)))
 	labels["getarcane.app/secret-keys"] = string(encodedKeys)
 	container.Labels = labels
 	var previousFiles []string
@@ -100,7 +109,7 @@ func (s *SwarmService) prepareSecretSpec(ctx context.Context, spec mobySwarm.Ser
 	return spec, nil
 }
 
-// ApplySecretBindings updates existing service specs, including stacks without saved source files.
+// ApplySecretBindings redeploys saved stacks when Compose interpolation is needed.
 func (s *SwarmService) ApplySecretBindings(ctx context.Context, owner types.SecretOwner) error {
 	if err := s.ensureSwarmManager(ctx); err != nil {
 		return err
@@ -118,6 +127,21 @@ func (s *SwarmService) ApplySecretBindings(ctx context.Context, owner types.Secr
 			return listErr
 		}
 		services = listed.Items
+		if len(services) == 0 || len(resolved.ComposeVariables) > 0 {
+			source, sourceErr := s.stacks.GetStackSource(ctx, "0", owner.ID)
+			if sourceErr != nil {
+				return sourceErr
+			}
+			_, deployErr := s.stacks.DeployStack(ctx, "0", types.SwarmStackDeployRequest{
+				Name:             owner.ID,
+				ComposeContent:   source.ComposeContent,
+				OverrideContent:  source.OverrideContent,
+				EnvContent:       source.EnvContent,
+				Files:            source.Files,
+				WithRegistryAuth: true,
+			})
+			return deployErr
+		}
 	} else {
 		inspected, inspectErr := s.dockerService.Call(ctx, dockerInternal.TimeoutSwarm, func(ctx context.Context, c *mobyClient.Client) (mobyClient.ServiceInspectResult, error) {
 			return c.ServiceInspect(ctx, owner.ID, mobyClient.ServiceInspectOptions{})

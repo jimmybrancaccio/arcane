@@ -20,6 +20,7 @@ import (
 	"getarcane.dev/arcane/v3/internal/database"
 	dockerInternal "getarcane.dev/arcane/v3/internal/docker"
 	settingsInternal "getarcane.dev/arcane/v3/internal/settings"
+	"getarcane.dev/arcane/v3/pkg/projects"
 	"getarcane.dev/types/v3"
 )
 
@@ -102,4 +103,60 @@ func TestInfisicalEnvironmentPreservesUnrelatedServiceConfiguration(t *testing.T
 	require.ElementsMatch(t, []string{"KEEP=unchanged", "PASSWORD=new", "TOKEN=scoped"}, updated.TaskTemplate.ContainerSpec.Env)
 	require.Equal(t, "example:latest", updated.TaskTemplate.ContainerSpec.Image)
 	require.True(t, runtime.recorded)
+}
+
+func TestInfisicalStackComposeVariableIsMaskedInServiceEnvironments(t *testing.T) {
+	const secret = "synthetic-browserless-token"
+	const endpoint = "ws://rsshub_browserless:3000?token="
+	const content = `
+services:
+  browserless:
+    image: browserless/chromium
+    environment:
+      TOKEN: ${BROWSERLESS_TOKEN:?required}
+  rsshub:
+    image: diygod/rsshub
+    environment:
+      PLAYWRIGHT_CDP_ENDPOINT: "ws://rsshub_browserless:3000?token=${BROWSERLESS_TOKEN}"
+  redis:
+    image: redis
+`
+	resolution := types.SecretResolution{
+		ComposeVariables: map[string]string{"BROWSERLESS_TOKEN": secret},
+		Hashes:           map[string]string{"binding": "version"},
+	}
+	dir := t.TempDir()
+	model, err := projects.LoadComposeProjectFromContent(t.Context(), types.ComposeContentOptions{
+		ComposeContent: content,
+		ProjectName:    "rsshub",
+		WorkingDir:     dir,
+		EnvOverride:    resolution.ComposeVariables,
+	})
+	require.NoError(t, err)
+	expected := map[string]struct {
+		keys string
+		env  []string
+	}{
+		"browserless": {env: []string{"TOKEN=" + secret}, keys: `["TOKEN"]`},
+		"rsshub":      {env: []string{"PLAYWRIGHT_CDP_ENDPOINT=" + endpoint + secret}, keys: `["PLAYWRIGHT_CDP_ENDPOINT"]`},
+		"redis":       {keys: `[]`},
+	}
+	svc := &SwarmService{}
+	for name, service := range model.Services {
+		var env []string
+		for key, value := range service.Environment {
+			if value != nil {
+				env = append(env, key+"="+*value)
+			}
+		}
+		spec, prepareErr := svc.prepareSecretSpec(t.Context(), mobySwarm.ServiceSpec{
+			Annotations: mobySwarm.Annotations{Name: "rsshub_" + name, Labels: map[string]string{types.SwarmStackNamespaceLabel: "rsshub"}},
+			TaskTemplate: mobySwarm.TaskSpec{
+				ContainerSpec: &mobySwarm.ContainerSpec{Env: env},
+			},
+		}, resolution)
+		require.NoError(t, prepareErr)
+		require.ElementsMatch(t, expected[name].env, spec.TaskTemplate.ContainerSpec.Env)
+		require.Equal(t, expected[name].keys, spec.TaskTemplate.ContainerSpec.Labels["getarcane.app/secret-keys"])
+	}
 }

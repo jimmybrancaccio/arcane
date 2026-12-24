@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/url"
 	"path"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 	"getarcane.dev/arcane/v3/pkg/pagination"
 	"getarcane.dev/arcane/v3/pkg/paths"
 	"getarcane.dev/arcane/v3/pkg/projects"
+	"getarcane.dev/arcane/v3/pkg/redact"
 	"getarcane.dev/arcane/v3/pkg/swarm"
 	"getarcane.dev/types/v3"
 )
@@ -277,8 +279,11 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 	if secretErr != nil {
 		return nil, secretErr
 	}
+	interpolation := make(map[string]string, len(resolved.Environment)+len(resolved.ComposeVariables))
+	maps.Copy(interpolation, resolved.Environment)
+	maps.Copy(interpolation, resolved.ComposeVariables)
 	model, deployStackErr := swarm.DeployStack(ctx, dockerClient, swarm.StackDeployOptions{
-		EnvOverride: resolved.Environment,
+		EnvOverride: interpolation,
 		PrepareService: func(ctx context.Context, spec mobySwarm.ServiceSpec) (mobySwarm.ServiceSpec, error) {
 			return s.secrets.Prepare(ctx, spec, resolved)
 		},
@@ -295,7 +300,7 @@ func (s *Service) DeployStack(ctx context.Context, environmentID string, req typ
 		ProjectsDirectory:    s.projectsDirectory(ctx),
 	})
 	if deployStackErr != nil {
-		return nil, classifySwarmStackError(deployStackErr)
+		return nil, classifySwarmStackError(redact.NewRedactor(resolved.ComposeVariables).Error(deployStackErr))
 	}
 
 	if recordErr := s.secrets.Record(ctx, owner, resolved); recordErr != nil {

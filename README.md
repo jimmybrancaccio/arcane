@@ -36,7 +36,7 @@ Configure Universal Auth under **System → Secret Sources**. A source can suppl
 
 Use **Secret Sources** on a project, container overview, Swarm stack, or Swarm service to preview key names and configure delivery. New Compose projects also offer a source picker. Bindings are explicit: choosing a default source does not inject secrets into every workload. Required bindings block deployment when secrets cannot be fetched. Optional bindings display fetch failures and allow the operation to continue.
 
-For a Compose project, choose **Compose variable** to supply a value during interpolation. For example, map an Infisical key to `BROWSERLESS_TOKEN` for `TOKEN: ${BROWSERLESS_TOKEN}` or a URL that contains `${BROWSERLESS_TOKEN}`. Keep these references in the Compose file. Choose **Environment variable** to set a container environment variable directly.
+For a Compose project or a Swarm stack with saved Compose source, choose **Compose variable** to supply a value during interpolation. For example, map an Infisical key to `BROWSERLESS_TOKEN` for `TOKEN: ${BROWSERLESS_TOKEN}` or a URL that contains `${BROWSERLESS_TOKEN}`. Keep these references in the Compose file. Choose **Environment variable** to set a container environment variable directly.
 
 Swarm bindings support environment variables and native secret files under `/run/secrets`, including per-service mappings and file ownership/permissions. Native secrets use versioned names; previous versions are retained for Docker rollback. Applying changes updates service specifications and replaces tasks according to the service's update policy. Environment-variable values remain visible to users with Docker inspection access.
 

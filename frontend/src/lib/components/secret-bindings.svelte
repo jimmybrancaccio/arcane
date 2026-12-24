@@ -29,12 +29,14 @@
 		owner,
 		composeContents = [],
 		composeIncomplete = false,
+		onApplied,
 		onDraft
 	}: {
 		environmentId: string;
 		owner: SecretOwner;
 		composeContents?: string[];
 		composeIncomplete?: boolean;
+		onApplied?: () => Promise<void>;
 		onDraft?: (value: SecretBindingWrite) => void;
 	} = $props();
 	const canUse = $derived(hasPermission('secret-sources:use', environmentId));
@@ -78,12 +80,33 @@
 		return unsavedMappings || Boolean(bindings.data?.length);
 	});
 	const composeWorkload = $derived(owner.kind === 'project' || owner.kind === 'stack');
-	const suggestions = $derived(suggestSecretMappings(composeContents, keys, owner.kind === 'project' ? 'project' : 'stack'));
-	const unmatchedKeys = $derived(keys.filter((key) => !mappings.some((mapping) => mapping.key === key)));
+	const suggestions = $derived(suggestSecretMappings(composeContents, keys));
+	const savedTargetBindings = $derived(
+		(bindings.data ?? []).filter(
+			(binding) =>
+				binding.id !== editingId &&
+				binding.enabled &&
+				binding.sourceId === sourceId &&
+				binding.target.projectId === target.projectId &&
+				binding.target.environment === target.environment &&
+				binding.target.path === target.path
+		)
+	);
+	const unmatchedKeys = $derived(
+		keys.filter(
+			(key) =>
+				!mappings.some((mapping) => mapping.key === key) &&
+				!savedTargetBindings.some(
+					(binding) =>
+						binding.mappings.some((mapping) => mapping.key === key) ||
+						(binding.mappings.length === 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+				)
+		)
+	);
 	const nativeSupported = $derived(owner.kind === 'stack' || owner.kind === 'service');
 	const deliveryOptions = $derived([
 		{ value: 'environment', label: m.environment_variable() },
-		...(owner.kind === 'project' ? [{ value: 'compose', label: m.compose_variable() }] : []),
+		...(composeWorkload ? [{ value: 'compose', label: m.compose_variable() }] : []),
 		...(nativeSupported ? [{ value: 'file', label: m.native_secret_file() }] : [])
 	]);
 	const prefix = $derived(`infisical-${owner.kind}-${owner.id}`);
@@ -129,7 +152,15 @@
 		});
 	}
 	function reviewSuggestions() {
-		mappings = suggestions.mappings.map((mapping) => ({ ...mapping }));
+		const existing = [...mappings, ...savedTargetBindings.flatMap((binding) => binding.mappings)];
+		const additions = suggestions.mappings.filter(
+			(suggested) =>
+				!existing.some(
+					(mapping) =>
+						mapping.name === suggested.name && mapping.delivery === suggested.delivery && mapping.service === suggested.service
+				)
+		);
+		mappings = [...mappings, ...additions.map((mapping) => ({ ...mapping }))];
 		reviewedSuggestions = true;
 	}
 	async function preview() {
@@ -149,12 +180,7 @@
 				manualKey = keys[0] ?? '';
 				if (!editingId) {
 					if (composeWorkload) {
-						mappings = suggestSecretMappings(
-							composeContents,
-							result.keys,
-							owner.kind === 'project' ? 'project' : 'stack'
-						).mappings;
-						reviewedSuggestions = true;
+						reviewSuggestions();
 					} else mappings = keys.map((key) => ({ key, name: key, delivery: 'environment' }));
 				}
 			},
@@ -230,7 +256,7 @@
 			onSuccess: async () => {
 				if (requestedSelection !== selection) return;
 				redeployPending = false;
-				await bindings.refetch();
+				await Promise.all([bindings.refetch(), onApplied?.()]);
 			},
 			onError: async (error) => {
 				if (requestedSelection !== selection) return;
@@ -389,16 +415,16 @@
 						{m.suggest_secret_mappings()}
 					</Button>
 					<p class="text-sm text-muted-foreground">{m.review_secret_mapping_suggestions()}</p>
-					{#if owner.kind === 'project'}<p class="text-sm text-muted-foreground">
-							{m.compose_variable_mapping_description()}
-						</p>{/if}
+					<p class="text-sm text-muted-foreground">{m.compose_variable_mapping_description()}</p>
 					{#if suggestions.status === 'missing'}<p role="status">
 							{m.secret_mapping_source_missing()}
 						</p>{:else if suggestions.status === 'invalid'}<p role="alert" class="text-destructive">
 							{m.secret_mapping_source_invalid()}
 						</p>{/if}
 					{#if suggestions.hasExternalInputs || composeIncomplete}<p role="status">{m.secret_mapping_external_inputs()}</p>{/if}
-					{#if reviewedSuggestions && mappings.length === 0}<p role="status">{m.no_secret_mapping_suggestions()}</p>{/if}
+					{#if reviewedSuggestions && suggestions.mappings.length === 0}<p role="status">
+							{m.no_secret_mapping_suggestions()}
+						</p>{/if}
 					{#if unmatchedKeys.length}<p class="text-sm">
 							{m.unmapped_secret_keys()}: <span class="font-mono">{unmatchedKeys.join(', ')}</span>
 						</p>{/if}
@@ -471,21 +497,24 @@
 							<SelectWithLabel
 								id={`${prefix}-manual-service`}
 								label={m.recipient_service()}
-								value={manualService}
+								value={manualService || '*'}
 								onValueChange={(value) => {
-									manualService = value;
+									manualService = value === '*' ? '' : value;
 								}}
-								options={suggestions.services.map((service) => ({ value: service, label: service }))}
+								options={[
+									{ value: '*', label: m.compose_variable() },
+									...suggestions.services.map((service) => ({ value: service, label: service }))
+								]}
 							/>
 						{:else if owner.kind !== 'project'}
 							<Input aria-label={m.service_name_optional()} placeholder={m.service_name_optional()} bind:value={manualService} />
 						{/if}
 						<Button
 							variant="outline"
-							disabled={busy || stalePreview || !manualKey || (owner.kind === 'stack' && !manualService.trim())}
+							disabled={busy || stalePreview || !manualKey}
 							onclick={() => {
 								const mapping: SecretMapping =
-									owner.kind === 'project'
+									composeWorkload && !manualService.trim()
 										? { key: manualKey, name: manualKey, delivery: 'compose' }
 										: { key: manualKey, name: manualKey, delivery: 'environment', service: manualService.trim() };
 								mappings = [...mappings, mapping];
