@@ -323,6 +323,7 @@
 			environmentId={data.envId}
 			owner={{ kind: 'stack', id: data.stackName }}
 			composeContents={[source?.composeContent ?? '', source?.overrideContent ?? '']}
+			onApplied={refresh}
 		/>
 		<div class="flex min-h-screen-inset-18 flex-col gap-4">
 			{#if !hasLiveStack && canViewSource}

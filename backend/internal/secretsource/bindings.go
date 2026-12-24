@@ -84,8 +84,8 @@ func validateBinding(req types.SecretBindingWrite) error {
 			if !envKey.MatchString(m.Name) {
 				return errors.New("invalid environment variable name")
 			}
-			if m.Delivery == "compose" && (req.Owner.Kind != "project" || m.Service != "") {
-				return errors.New("variable interpolation requires a Compose project without a service target")
+			if m.Delivery == "compose" && (!slices.Contains([]string{"project", "stack"}, req.Owner.Kind) || m.Service != "") {
+				return errors.New("variable interpolation requires a Compose project or Swarm stack without a service target")
 			}
 		case "file":
 			if req.Owner.Kind != "stack" && req.Owner.Kind != "service" {

@@ -4,7 +4,7 @@ import { test } from 'vite-plus/test';
 
 import { suggestSecretMappings } from './secret-mappings.js';
 
-test('scopes shared and renamed secrets to only services declaring them', () => {
+test('suggests Compose variables and scopes direct environment mappings', () => {
 	const result = suggestSecretMappings(
 		[
 			`
@@ -26,20 +26,18 @@ services:
 	);
 	assert.equal(result.status, 'available');
 	assert.deepEqual(result.mappings, [
-		{ key: 'RENDERER_TOKEN', name: 'AUTH_TOKEN', service: 'web', delivery: 'environment' },
-		{ key: 'DB_PASS', name: 'DB_PASS', service: 'web', delivery: 'environment' },
+		{ key: 'RENDERER_TOKEN', name: 'RENDERER_TOKEN', delivery: 'compose' },
+		{ key: 'DB_PASS', name: 'DB_PASS', delivery: 'compose' },
 		{ key: 'DB_PASS', name: 'DB_PASS', service: 'worker', delivery: 'environment' },
-		{ key: 'SMTP_PASSWORD', name: 'SMTP_PASSWORD', service: 'worker', delivery: 'environment' }
+		{ key: 'SMTP_PASSWORD', name: 'SMTP_PASSWORD', delivery: 'compose' }
 	]);
 	assert.deepEqual(result.unmatchedKeys, ['UNUSED']);
-	assert.ok(result.mappings.every((mapping) => Boolean(mapping.service)));
 
 	const project = suggestSecretMappings(
 		[
 			'services: {browserless: {environment: {TOKEN: "${BROWSERLESS_TOKEN:?required}", SECOND_TOKEN: "$BROWSERLESS_TOKEN"}}, cache: {image: redis}}'
 		],
-		['BROWSERLESS_TOKEN', 'TOKEN', 'OTHER_KEY'],
-		'project'
+		['BROWSERLESS_TOKEN', 'TOKEN', 'OTHER_KEY']
 	);
 	assert.deepEqual(project.mappings, [{ key: 'BROWSERLESS_TOKEN', name: 'BROWSERLESS_TOKEN', delivery: 'compose' }]);
 	assert.deepEqual(project.unmatchedKeys, ['OTHER_KEY', 'TOKEN']);
@@ -71,9 +69,9 @@ services:
 	assert.deepEqual(
 		result.mappings.map(({ service, name, key }) => [service, name, key]),
 		[
-			['app', 'PASSWORD', 'NEW_PASSWORD'],
+			[undefined, 'NEW_PASSWORD', 'NEW_PASSWORD'],
 			['app', 'SHARED', 'SHARED'],
-			['worker', 'PASSWORD', 'OLD_PASSWORD'],
+			[undefined, 'OLD_PASSWORD', 'OLD_PASSWORD'],
 			['worker', 'SHARED', 'SHARED']
 		]
 	);
